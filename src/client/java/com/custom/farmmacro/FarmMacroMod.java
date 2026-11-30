@@ -16,7 +16,14 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Locale;
 
-/** Client-only entrypoint. Nothing here touches the network protocol, so it is safe on any server. */
+/**
+ * Client-only entrypoint. Nothing here touches the network protocol, so it is safe on any server.
+ *
+ * Keybind safety: the macro never reads or fakes raw key codes for gameplay. The two keybinds below are
+ * ordinary, rebindable KeyBindings (GLFW codes are only their DEFAULTS), and every in-game action the macro
+ * performs goes through the player's own movement / attack / use KeyBindings, PlayerInventory slot
+ * selection or screen-handler clicks, so any custom layout (mouse buttons, non-number hotbar keys) works.
+ */
 public class FarmMacroMod implements ClientModInitializer {
 
     public static final String MOD_ID = "farmmacro";
@@ -30,7 +37,7 @@ public class FarmMacroMod implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         MacroEngine engine = MacroEngine.get();
-        MacroConfigManager.load(engine);
+        MacroConfigManager.load(engine); // active config + named presets from config/farmmacro/
 
         // --- keybinds (category shown as "Farm Macro" via the lang file) ---
         KeyBinding.Category category = KeyBinding.Category.create(Identifier.of(MOD_ID, "main"));
@@ -77,6 +84,6 @@ public class FarmMacroMod implements ClientModInitializer {
                     context.drawTextWithShadow(mc.textRenderer, text, 6, 6, HUD_COLOR);
                 });
 
-        LOGGER.info("Farm Macro loaded ({} steps)", engine.getSteps().size());
+        LOGGER.info("Farm Macro loaded ({} steps, {} presets)", engine.getSteps().size(), engine.getPresetNames().size());
     }
 }

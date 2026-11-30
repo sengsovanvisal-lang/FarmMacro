@@ -1,0 +1,960 @@
+package com.custom.farmmacro;
+
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.ingame.HandledScreen;
+import net.minecraft.client.gui.screen.ingame.InventoryScreen;
+import net.minecraft.client.input.KeyInput;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.entity.player.PlayerInventory;
+import net.minecraft.item.ItemStack;
+import net.minecraft.registry.Registries;
+import net.minecraft.screen.Generic3x3ContainerScreenHandler;
+import net.minecraft.screen.GenericContainerScreenHandler;
+import net.minecraft.screen.HopperScreenHandler;
+import net.minecraft.screen.ScreenHandler;
+import net.minecraft.screen.ShulkerBoxScreenHandler;
+import net.minecraft.screen.slot.Slot;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.text.Text;
+import net.minecraft.util.math.MathHelper;
+import org.lwjgl.glfw.GLFW;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Shared macro controller. Lives independently of any GUI screen and is driven by
+ * ClientTickEvents.END_CLIENT_TICK (see FarmMacroMod).
+ *
+ * Step durations use System.nanoTime() (wall clock), never tick counting, so a 45 minute WAIT stays
+ * accurate even when the server's TPS drops. Every step additionally runs for at least one client tick
+ * (see stepTicks), so 0.05s / 0.1s steps are never skipped before the game has processed them.
+ *
+ * No gameplay step uses raw GLFW key codes: movement / click / use go through the player's own
+ * KeyBindings, hotbar selection through PlayerInventory, inventory work through SlotActionType clicks.
+ */
+public final class MacroEngine {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger("farmmacro");
+    private static final MacroEngine INSTANCE = new MacroEngine();
+
+    public static MacroEngine get() {
+        return INSTANCE;
+    }
+
+    public static final int MAX_PRESET_NAME = 32;
+
+    /** CHEST_QUICK_MOVE_ALL: one slot every 3 client ticks. */
+    private static final int CHEST_INTERVAL_TICKS = 3;
+    /** TAKE_FROM_CONTAINER: one slot per client tick. */
+    private static final int TAKE_INTERVAL_TICKS = 1;
+    /** Ticks to wait after a container opens so the server's slot contents have arrived. */
+    private static final int CONTAINER_SYNC_GRACE_TICKS = 5;
+    /** Completion-driven steps with duration 0 wait this long before giving up. */
+    private static final long DEFAULT_TIMEOUT_MS = 3000L;
+    /** Max timer overshoot carried into the next step (drift-free long loops without bursts after lag). */
+    private static final long MAX_CARRY_NANOS = 100_000_000L;
+
+    private static final int PLAYER_INVENTORY_SLOTS = 36;
+    private static final int MAIN_INV_FIRST = 9;   // player screen handler slots 9..35 = main inventory
+    private static final int MAIN_INV_LAST = 35;
+    private static final int HOTBAR_FIRST = 36;    // player screen handler slots 36..44 = hotbar
+    /** Safety valve so a rejected click can never loop forever. */
+    private static final int MAX_RESTOCK_CLICKS = 40;
+
+    // =====================================================================================
+    // Nested config types (persisted by MacroConfigManager)
+    // =====================================================================================
+
+    /** A named, saved farm setup. */
+    public static final class Preset {
+        public boolean loopEnabled = false;
+        public List<MacroStep> steps = new ArrayList<>();
+    }
+
+    /** Auto-stop conditions. A threshold of 0 disables that individual check. */
+    public static final class FailSafeSettings {
+        public boolean enabled = true;
+        /** Stop when the held damageable tool has fewer than this many uses left. */
+        public int minDurability = 15;
+        /** Stop when health (in half hearts) falls below this. */
+        public float minHealth = 6.0f;
+        /** Stop when health falls by at least this much in a single tick. */
+        public float maxHealthDropPerTick = 6.0f;
+        /** Stop when the player moves farther than this (blocks) in a single tick (teleport). */
+        public double maxMovePerTick = 5.0;
+
+        public void sanitize() {
+            minDurability = Math.max(0, Math.min(minDurability, 100_000));
+            minHealth = Float.isFinite(minHealth) ? Math.max(0f, Math.min(minHealth, 1024f)) : 6.0f;
+            maxHealthDropPerTick = Float.isFinite(maxHealthDropPerTick) ? Math.max(0f, Math.min(maxHealthDropPerTick, 1024f)) : 6.0f;
+            maxMovePerTick = Double.isFinite(maxMovePerTick) ? Math.max(0.0, Math.min(maxMovePerTick, 100_000.0)) : 5.0;
+        }
+
+        public void copyFrom(FailSafeSettings o) {
+            enabled = o.enabled;
+            minDurability = o.minDurability;
+            minHealth = o.minHealth;
+            maxHealthDropPerTick = o.maxHealthDropPerTick;
+            maxMovePerTick = o.maxMovePerTick;
+            sanitize();
+        }
+    }
+
+    // ---- user data (edited by the GUI, persisted by MacroConfigManager) ----
+    private final List<MacroStep> steps = new ArrayList<>();
+    private boolean loopEnabled = false;
+    private final Map<String, Preset> presets = new LinkedHashMap<>();
+    private final FailSafeSettings failSafe = new FailSafeSettings();
+
+    // ---- runtime state (client thread only) ----
+    private boolean running = false;
+    private boolean skipNextTick = false;
+    private boolean restartPending = false;
+    private int stepIndex = 0;
+    private int orphanNextIndex = -1;
+    private MacroStep current = null;
+    private long stepStartNanos = 0L;
+    private int stepTicks = 0;
+
+    // LOOK_AT
+    private float lookStartYaw;
+    private float lookStartPitch;
+    private float lookYawDelta;
+    private float lookEndPitch;
+
+    // container transfer (CHEST_QUICK_MOVE_ALL / TAKE_FROM_CONTAINER)
+    private int transferCursor;
+    private int ticksSinceClick;
+    private int containerOpenTicks;
+
+    // RESTOCK_HOTBAR
+    private int restockPhase;
+    private int restockSource;
+    private int restockClicks;
+
+    // DROP_ITEM
+    private boolean dropDone;
+
+    // last non-empty item id seen per hotbar slot (default filter for RESTOCK_HOTBAR)
+    private final String[] lastHotbarItemId = new String[9];
+
+    // fail-safe baselines
+    private ClientPlayerEntity lastPlayer;
+    private Object lastDimension;
+    private double lastX;
+    private double lastY;
+    private double lastZ;
+    private float lastHealth;
+
+    private MacroEngine() {
+    }
+
+    // =====================================================================================
+    // Step list / config accessors
+    // =====================================================================================
+
+    public List<MacroStep> getSteps() {
+        return Collections.unmodifiableList(steps);
+    }
+
+    public void setSteps(List<MacroStep> newSteps) {
+        steps.clear();
+        steps.addAll(newSteps);
+    }
+
+    public void addStep(MacroStep step) {
+        steps.add(step);
+    }
+
+    public void insertStep(int index, MacroStep step) {
+        steps.add(Math.max(0, Math.min(index, steps.size())), step);
+    }
+
+    /** Replaces the step at exactly this index. If it is the running step, it restarts with the new values. */
+    public void replaceStep(int index, MacroStep step) {
+        if (index < 0 || index >= steps.size()) {
+            return;
+        }
+        MacroStep old = steps.get(index);
+        steps.set(index, step);
+        if (running && old == current) {
+            current = step;
+            restartPending = true;
+        }
+    }
+
+    public void removeStep(int index) {
+        if (index < 0 || index >= steps.size()) {
+            return;
+        }
+        MacroStep removed = steps.remove(index);
+        if (running && removed == current) {
+            orphanNextIndex = index; // whatever now sits at this index is the step that follows
+        }
+    }
+
+    public void moveStep(int index, int delta) {
+        int target = index + delta;
+        if (index < 0 || index >= steps.size() || target < 0 || target >= steps.size()) {
+            return;
+        }
+        Collections.swap(steps, index, target);
+    }
+
+    public boolean isLoopEnabled() {
+        return loopEnabled;
+    }
+
+    public void setLoopEnabled(boolean loopEnabled) {
+        this.loopEnabled = loopEnabled;
+    }
+
+    public FailSafeSettings getFailSafe() {
+        return failSafe;
+    }
+
+    public void setFailSafe(FailSafeSettings settings) {
+        failSafe.copyFrom(settings);
+    }
+
+    // =====================================================================================
+    // Presets (memory; MacroConfigManager mirrors them to config/farmmacro/)
+    // =====================================================================================
+
+    public static String cleanPresetName(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String s = raw.trim();
+        if (s.length() > MAX_PRESET_NAME) {
+            s = s.substring(0, MAX_PRESET_NAME).trim();
+        }
+        return s;
+    }
+
+    public static List<MacroStep> copySteps(List<MacroStep> source) {
+        List<MacroStep> out = new ArrayList<>();
+        if (source != null) {
+            for (MacroStep s : source) {
+                if (s != null) {
+                    out.add(s.copy());
+                }
+            }
+        }
+        return out;
+    }
+
+    public List<String> getPresetNames() {
+        return new ArrayList<>(presets.keySet());
+    }
+
+    public Map<String, Preset> getPresets() {
+        return Collections.unmodifiableMap(presets);
+    }
+
+    public Preset getPreset(String rawName) {
+        return presets.get(cleanPresetName(rawName));
+    }
+
+    public boolean hasPreset(String rawName) {
+        return presets.containsKey(cleanPresetName(rawName));
+    }
+
+    /** Stores a deep copy of the active steps + loop flag under this name (other presets are untouched). */
+    public boolean savePreset(String rawName) {
+        String name = cleanPresetName(rawName);
+        if (name.isEmpty()) {
+            return false;
+        }
+        Preset p = new Preset();
+        p.loopEnabled = loopEnabled;
+        p.steps = copySteps(steps);
+        presets.put(name, p);
+        return true;
+    }
+
+    /** Stops the macro if it is running, then replaces the active steps + loop flag with the preset's. */
+    public boolean loadPreset(MinecraftClient client, String rawName) {
+        Preset p = presets.get(cleanPresetName(rawName));
+        if (p == null) {
+            return false;
+        }
+        stopInternal(client, "Stopped (preset loaded)");
+        steps.clear();
+        steps.addAll(copySteps(p.steps));
+        loopEnabled = p.loopEnabled;
+        return true;
+    }
+
+    public boolean deletePreset(String rawName) {
+        return presets.remove(cleanPresetName(rawName)) != null;
+    }
+
+    /** Replaces all presets in memory (used when (re)loading them from disk). */
+    public void setPresets(Map<String, Preset> incoming) {
+        presets.clear();
+        if (incoming == null) {
+            return;
+        }
+        for (Map.Entry<String, Preset> e : incoming.entrySet()) {
+            String name = cleanPresetName(e.getKey());
+            Preset src = e.getValue();
+            if (name.isEmpty() || src == null) {
+                continue;
+            }
+            Preset p = new Preset();
+            p.loopEnabled = src.loopEnabled;
+            if (src.steps != null) {
+                for (MacroStep s : src.steps) {
+                    if (s != null && s.sanitize()) {
+                        p.steps.add(s);
+                    }
+                }
+            }
+            presets.put(name, p);
+        }
+    }
+
+    // =====================================================================================
+    // Status accessors (GUI / HUD)
+    // =====================================================================================
+
+    public boolean isRunning() {
+        return running;
+    }
+
+    /** 0-based index of the active step (identity based, so it survives reordering in the GUI). */
+    public int getCurrentStepIndex() {
+        int idx = indexOfIdentity(current);
+        return idx >= 0 ? idx : stepIndex;
+    }
+
+    public MacroStep getCurrentStep() {
+        return running ? current : null;
+    }
+
+    /** Milliseconds left on the active step (completion-driven steps: left until their timeout). */
+    public long getRemainingMs() {
+        if (!running || current == null) {
+            return 0L;
+        }
+        long elapsedMs = (System.nanoTime() - stepStartNanos) / 1_000_000L;
+        return Math.max(0L, current.durationMs - elapsedMs);
+    }
+
+    // =====================================================================================
+    // Control
+    // =====================================================================================
+
+    public boolean canStart(MinecraftClient client) {
+        return client != null && client.player != null && client.world != null && !steps.isEmpty();
+    }
+
+    public boolean start(MinecraftClient client) {
+        if (running) {
+            return true;
+        }
+        if (!canStart(client)) {
+            return false;
+        }
+        try {
+            running = true;
+            skipNextTick = true; // never complete a step in the same tick it was started
+            resetBaselines(client);
+            recordHotbar(client.player);
+            beginStep(client, 0, System.nanoTime());
+            client.player.sendMessage(Text.literal("[Farm Macro] Started"), true);
+            return true;
+        } catch (Exception e) {
+            LOGGER.error("Failed to start macro", e);
+            stopInternal(client, "Stopped (error)");
+            return false;
+        }
+    }
+
+    public void toggle(MinecraftClient client) {
+        if (running) {
+            stopInternal(client, "Stopped");
+        } else if (!start(client) && client.player != null) {
+            client.player.sendMessage(Text.literal("[Farm Macro] Cannot start (no steps?)"), true);
+        }
+    }
+
+    public void stop(MinecraftClient client) {
+        stopInternal(client, "Stopped");
+    }
+
+    /** Always safe to call (also with a null player / during disconnect). */
+    public void stop(MinecraftClient client, String reason) {
+        stopInternal(client, reason);
+    }
+
+    private void stopInternal(MinecraftClient client, String reason) {
+        boolean wasRunning = running;
+        running = false;
+        current = null;
+        restartPending = false;
+        skipNextTick = false;
+        orphanNextIndex = -1;
+        lastPlayer = null;
+        lastDimension = null;
+        releaseAllKeys(client);
+        if (wasRunning && reason != null && client != null && client.player != null) {
+            client.player.sendMessage(Text.literal("[Farm Macro] " + reason), true);
+        }
+    }
+
+    /** Stops, releases keys and posts ONE message in chat (the engine is no longer running, so it cannot repeat). */
+    private void failSafeStop(MinecraftClient client, String why) {
+        stopInternal(client, null);
+        LOGGER.info("Fail-safe triggered: {}", why);
+        if (client != null && client.player != null) {
+            client.player.sendMessage(Text.literal("[Farm Macro] FAIL-SAFE: stopped - " + why), false);
+        }
+    }
+
+    /** Guarantees no movement / attack / use key stays stuck down. */
+    public void releaseAllKeys(MinecraftClient client) {
+        if (client == null || client.options == null) {
+            return;
+        }
+        client.options.forwardKey.setPressed(false);
+        client.options.backKey.setPressed(false);
+        client.options.leftKey.setPressed(false);
+        client.options.rightKey.setPressed(false);
+        client.options.attackKey.setPressed(false);
+        client.options.useKey.setPressed(false);
+    }
+
+    // =====================================================================================
+    // Tick
+    // =====================================================================================
+
+    public void onTick(MinecraftClient client) {
+        if (!running) {
+            return;
+        }
+        if (skipNextTick) {
+            skipNextTick = false;
+            return;
+        }
+        try {
+            ClientPlayerEntity player = client.player;
+            if (player == null || client.world == null) {
+                stopInternal(client, "Stopped (left world)");
+                return;
+            }
+            if (!player.isAlive() || player.getHealth() <= 0.0f) {
+                stopInternal(client, "Stopped (player died)");
+                return;
+            }
+            if (checkFailSafes(client, player)) {
+                return;
+            }
+            recordHotbar(player);
+
+            if (restartPending) {
+                restartPending = false;
+                int idx = indexOfIdentity(current);
+                beginStep(client, idx >= 0 ? idx : stepIndex, System.nanoTime());
+                return;
+            }
+
+            MacroStep step = current;
+            if (step == null || step.type == null) {
+                stopInternal(client, "Stopped");
+                return;
+            }
+
+            stepTicks++;
+            long now = System.nanoTime();
+            long elapsed = now - stepStartNanos;
+            long total = step.durationMs * 1_000_000L;
+
+            // Held keys are re-asserted every tick: opening a screen calls KeyBinding.unpressAll().
+            applyHeldKeys(client, step);
+
+            switch (step.type) {
+                case LOOK_AT -> applyLook(player, elapsed, total);
+                case DROP_ITEM -> {
+                    // The slot was selected in beginStep; the server learns about it at the start of this tick,
+                    // so the drop packet is now guaranteed to hit the right slot.
+                    if (!dropDone) {
+                        dropDone = true;
+                        doDrop(player);
+                    }
+                }
+                case CHEST_QUICK_MOVE_ALL -> {
+                    if (tickContainerTransfer(client, player, elapsed, total, CHEST_INTERVAL_TICKS, null)) {
+                        advance(client, now, false);
+                    }
+                    return;
+                }
+                case TAKE_FROM_CONTAINER -> {
+                    String filter = MacroStep.normalizeItemId(step.itemFilter);
+                    if (tickContainerTransfer(client, player, elapsed, total, TAKE_INTERVAL_TICKS, filter.isEmpty() ? null : filter)) {
+                        advance(client, now, false);
+                    }
+                    return;
+                }
+                case RESTOCK_HOTBAR -> {
+                    if (tickRestock(client, player, elapsed, total)) {
+                        advance(client, now, false);
+                    }
+                    return;
+                }
+                default -> {
+                    // Walk / strafe / hold: handled by applyHeldKeys. Click / close / open / hotbar / enter act once
+                    // in beginStep. WAIT does nothing. All of them wait out the remaining duration.
+                }
+            }
+
+            if (stepTicks >= 1 && elapsed >= total) {
+                advance(client, now, true);
+            }
+        } catch (Exception e) {
+            LOGGER.error("Macro error, stopping", e);
+            stopInternal(client, "Stopped (error, see log)");
+        }
+    }
+
+    // =====================================================================================
+    // Fail-safes
+    // =====================================================================================
+
+    private void resetBaselines(MinecraftClient client) {
+        ClientPlayerEntity p = client.player;
+        lastPlayer = p;
+        lastDimension = client.world != null ? client.world.getRegistryKey() : null;
+        if (p != null) {
+            lastX = p.getX();
+            lastY = p.getY();
+            lastZ = p.getZ();
+            lastHealth = p.getHealth();
+        }
+    }
+
+    /** @return true if a fail-safe fired and the macro has been stopped. */
+    private boolean checkFailSafes(MinecraftClient client, ClientPlayerEntity player) {
+        FailSafeSettings fs = failSafe;
+        Object dimension = client.world.getRegistryKey();
+
+        if (fs.enabled && lastPlayer != null) {
+            if (player != lastPlayer || lastDimension == null || !dimension.equals(lastDimension)) {
+                failSafeStop(client, "dimension / world changed");
+                return true;
+            }
+
+            float health = player.getHealth();
+            if (fs.minHealth > 0f && health < fs.minHealth) {
+                failSafeStop(client, String.format(Locale.ROOT, "health low (%.1f)", health));
+                return true;
+            }
+            if (fs.maxHealthDropPerTick > 0f && (lastHealth - health) >= fs.maxHealthDropPerTick) {
+                failSafeStop(client, String.format(Locale.ROOT, "sudden health drop (%.1f -> %.1f)", lastHealth, health));
+                return true;
+            }
+
+            if (fs.maxMovePerTick > 0.0) {
+                double dx = player.getX() - lastX;
+                double dy = player.getY() - lastY;
+                double dz = player.getZ() - lastZ;
+                double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                if (dist > fs.maxMovePerTick) {
+                    failSafeStop(client, String.format(Locale.ROOT, "position jump / teleport (%.1f blocks)", dist));
+                    return true;
+                }
+            }
+
+            if (fs.minDurability > 0) {
+                ItemStack held = player.getMainHandStack();
+                if (!held.isEmpty() && held.isDamageable()) { // items that cannot take damage are ignored
+                    int remaining = held.getMaxDamage() - held.getDamage();
+                    if (remaining < fs.minDurability) {
+                        failSafeStop(client, "tool durability low (" + remaining + " uses left)");
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Re-baseline every tick (also while fail-safes are off, so turning them on never sees a stale jump).
+        lastPlayer = player;
+        lastDimension = dimension;
+        lastX = player.getX();
+        lastY = player.getY();
+        lastZ = player.getZ();
+        lastHealth = player.getHealth();
+        return false;
+    }
+
+    // =====================================================================================
+    // Step transitions
+    // =====================================================================================
+
+    private void advance(MinecraftClient client, long now, boolean timeBased) {
+        releaseAllKeys(client);
+
+        int next;
+        int idx = indexOfIdentity(current);
+        if (idx >= 0) {
+            next = idx + 1;
+        } else {
+            // the running step was deleted in the GUI: continue with whatever took its slot
+            next = orphanNextIndex >= 0 ? orphanNextIndex : stepIndex;
+        }
+
+        if (next >= steps.size()) {
+            if (loopEnabled && !steps.isEmpty()) {
+                next = 0;
+            } else {
+                stopInternal(client, "Finished");
+                return;
+            }
+        }
+
+        long nextStart = now;
+        if (timeBased && current != null) {
+            long idealEnd = stepStartNanos + current.durationMs * 1_000_000L;
+            long overshoot = Math.max(0L, now - idealEnd);
+            nextStart = now - Math.min(overshoot, MAX_CARRY_NANOS);
+        }
+        beginStep(client, next, nextStart);
+    }
+
+    private void beginStep(MinecraftClient client, int index, long startNanos) {
+        releaseAllKeys(client); // e.g. movement step -> WAIT must never leave a key down
+
+        stepIndex = index;
+        orphanNextIndex = -1;
+        current = steps.get(index);
+        stepStartNanos = startNanos;
+        stepTicks = 0;
+        transferCursor = 0;
+        ticksSinceClick = 100; // first click happens as soon as allowed
+        containerOpenTicks = 0;
+        restockPhase = 0;
+        restockSource = -1;
+        restockClicks = 0;
+        dropDone = false;
+
+        ClientPlayerEntity player = client.player;
+        if (current.type == null || player == null) {
+            return;
+        }
+
+        // Apply held keys right away so the very next game tick already sees them.
+        applyHeldKeys(client, current);
+
+        switch (current.type) {
+            case LOOK_AT -> {
+                lookStartYaw = player.getYaw();
+                lookStartPitch = player.getPitch();
+                lookYawDelta = MathHelper.wrapDegrees(current.targetYaw - lookStartYaw); // shortest way round
+                lookEndPitch = MathHelper.clamp(current.targetPitch, -90f, 90f);
+            }
+            case RIGHT_CLICK_WORLD -> clickOnce(client.options.useKey);
+            case LEFT_CLICK_WORLD -> clickOnce(client.options.attackKey);
+            case CLOSE_SCREEN -> doCloseScreen(client, player);
+            case OPEN_INVENTORY -> doOpenInventory(client, player);
+            case HOTBAR_SLOT -> selectHotbarSlot(player, current.hotbarSlot);
+            case PRESS_ENTER -> doPressEnter(client, player);
+            case DROP_ITEM -> selectHotbarSlot(player, current.hotbarSlot); // 0 = keep current slot
+            default -> {
+            }
+        }
+    }
+
+    private void applyHeldKeys(MinecraftClient client, MacroStep step) {
+        switch (step.type) {
+            case WALK_FORWARD -> client.options.forwardKey.setPressed(true);
+            case WALK_BACKWARD -> client.options.backKey.setPressed(true);
+            case STRAFE_LEFT -> client.options.leftKey.setPressed(true);
+            case STRAFE_RIGHT -> client.options.rightKey.setPressed(true);
+            case HOLD_LEFT_CLICK -> client.options.attackKey.setPressed(true);
+            case HOLD_RIGHT_CLICK -> client.options.useKey.setPressed(true);
+            default -> {
+            }
+        }
+    }
+
+    /**
+     * Registers exactly one press with the game's own key handling (same path as a physical click),
+     * using whatever key or mouse button the player bound, so custom keybind layouts keep working.
+     */
+    private static void clickOnce(KeyBinding binding) {
+        KeyBinding.onKeyPressed(InputUtil.fromTranslationKey(binding.getBoundKeyTranslationKey()));
+    }
+
+    private int indexOfIdentity(MacroStep step) {
+        if (step == null) {
+            return -1;
+        }
+        for (int i = 0; i < steps.size(); i++) {
+            if (steps.get(i) == step) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // =====================================================================================
+    // LOOK_AT
+    // =====================================================================================
+
+    private void applyLook(ClientPlayerEntity player, long elapsedNanos, long totalNanos) {
+        float t = totalNanos <= 0L ? 1f : MathHelper.clamp((float) ((double) elapsedNanos / (double) totalNanos), 0f, 1f);
+        float eased = t * t * (3f - 2f * t); // smoothstep
+        // Yaw is deliberately NOT wrapped mid-flight: wrapping would make the renderer's
+        // previous -> current rotation interpolation spin the camera the long way round.
+        player.setYaw(lookStartYaw + lookYawDelta * eased);
+        player.setPitch(MathHelper.clamp(lookStartPitch + (lookEndPitch - lookStartPitch) * eased, -90f, 90f));
+    }
+
+    // =====================================================================================
+    // Screens / inventory / hotbar / chat steps
+    // =====================================================================================
+
+    private void doOpenInventory(MinecraftClient client, ClientPlayerEntity player) {
+        if (client.currentScreen == null) {
+            client.setScreen(new InventoryScreen(player));
+        } else if (client.currentScreen instanceof HandledScreen<?>) {
+            player.closeHandledScreen();
+        }
+    }
+
+    private void doCloseScreen(MinecraftClient client, ClientPlayerEntity player) {
+        if (client.currentScreen != null) {
+            player.closeHandledScreen();
+            client.setScreen(null);
+        }
+    }
+
+    /** Logical selection: independent of whatever keys the player bound to the hotbar. 0 = leave unchanged. */
+    private void selectHotbarSlot(ClientPlayerEntity player, int slot1to9) {
+        if (slot1to9 >= 1 && slot1to9 <= 9) {
+            player.getInventory().setSelectedSlot(slot1to9 - 1);
+        }
+    }
+
+    private void doPressEnter(MinecraftClient client, ClientPlayerEntity player) {
+        String t = current.text == null ? "" : current.text.trim();
+        if (!t.isEmpty()) {
+            if (t.startsWith("/")) {
+                String command = t.substring(1).trim();
+                if (!command.isEmpty()) {
+                    player.networkHandler.sendChatCommand(command);
+                }
+            } else {
+                player.networkHandler.sendChatMessage(t);
+            }
+            return;
+        }
+        // No text configured: deliver Enter to whatever screen is open (not our own editor).
+        if (client.currentScreen != null && !(client.currentScreen instanceof FarmMacroScreen)) {
+            pressEnterOnScreen(client);
+        }
+    }
+
+    /** Isolated so it is a one-line fix if the key-event signature differs in your exact 1.21.11 Yarn build. */
+    private static void pressEnterOnScreen(MinecraftClient client) {
+        KeyInput enter = new KeyInput(GLFW.GLFW_KEY_ENTER, 0, 0);
+        client.currentScreen.keyPressed(enter);
+        client.currentScreen.keyReleased(enter);
+    }
+
+    private void doDrop(ClientPlayerEntity player) {
+        if (!player.getMainHandStack().isEmpty()) {
+            player.dropSelectedItem(current.dropFullStack); // false = one item, true = whole stack (same packets as the drop key)
+        }
+    }
+
+    // =====================================================================================
+    // Container transfer (CHEST_QUICK_MOVE_ALL / TAKE_FROM_CONTAINER)
+    // =====================================================================================
+
+    /**
+     * @param filter normalized item id, or null for "everything"
+     * @return true when this step is finished (all slots tried, or no container opened in time).
+     */
+    private boolean tickContainerTransfer(MinecraftClient client, ClientPlayerEntity player, long elapsedNanos, long totalNanos,
+                                          int intervalTicks, String filter) {
+        long timeoutNanos = (totalNanos > 0L ? totalNanos : DEFAULT_TIMEOUT_MS * 1_000_000L);
+        ScreenHandler handler = player.currentScreenHandler;
+
+        if (!(client.currentScreen instanceof HandledScreen<?>) || !isTransferableContainer(handler)) {
+            // Nothing suitable open (yet): wait for the preceding right-click to open it, up to the timeout.
+            return elapsedNanos >= timeoutNanos;
+        }
+        if (client.interactionManager == null) {
+            return true;
+        }
+        if (containerOpenTicks < CONTAINER_SYNC_GRACE_TICKS) {
+            containerOpenTicks++;
+            return false;
+        }
+        if (++ticksSinceClick < intervalTicks) {
+            return false;
+        }
+        ticksSinceClick = 0;
+
+        PlayerInventory playerInv = player.getInventory();
+        int containerSlots = handler.slots.size() - PLAYER_INVENTORY_SLOTS; // slots 0 .. containerSlots-1
+        while (transferCursor < containerSlots) {
+            int idx = transferCursor++;
+            Slot slot = handler.slots.get(idx);
+            if (slot.inventory != playerInv && slot.hasStack() && matchesFilter(slot.getStack(), filter)) {
+                client.interactionManager.clickSlot(handler.syncId, idx, 0, SlotActionType.QUICK_MOVE, player);
+                return false; // one slot per interval
+            }
+        }
+
+        if (current.closeAfterTransfer) {
+            player.closeHandledScreen();
+        }
+        return true;
+    }
+
+    private static boolean isTransferableContainer(ScreenHandler handler) {
+        return handler instanceof GenericContainerScreenHandler
+                || handler instanceof ShulkerBoxScreenHandler
+                || handler instanceof HopperScreenHandler
+                || handler instanceof Generic3x3ContainerScreenHandler;
+    }
+
+    // =====================================================================================
+    // RESTOCK_HOTBAR
+    // =====================================================================================
+
+    /**
+     * Tops up a hotbar slot from the main inventory, one click per tick.
+     * Phases: 0 = decide (swap in a stack, or start a merge), 1 = drop the picked-up stack on the hotbar slot,
+     * 2 = put any leftover back where it came from.
+     *
+     * @return true when the step is finished.
+     */
+    private boolean tickRestock(MinecraftClient client, ClientPlayerEntity player, long elapsedNanos, long totalNanos) {
+        long timeoutNanos = (totalNanos > 0L ? totalNanos : DEFAULT_TIMEOUT_MS * 1_000_000L);
+        ScreenHandler handler = player.currentScreenHandler;
+
+        if (handler != player.playerScreenHandler) {
+            // Another container (chest...) is open: inventory clicks would desync. Wait for it to close.
+            return elapsedNanos >= timeoutNanos;
+        }
+        if (client.interactionManager == null || restockClicks >= MAX_RESTOCK_CLICKS) {
+            return true;
+        }
+
+        int hotbarIdx = current.hotbarSlot >= 1 && current.hotbarSlot <= 9
+                ? current.hotbarSlot - 1
+                : player.getInventory().getSelectedSlot();
+        if (hotbarIdx < 0 || hotbarIdx > 8) {
+            return true;
+        }
+        int targetSlot = HOTBAR_FIRST + hotbarIdx;
+        if (targetSlot >= handler.slots.size()) {
+            return true;
+        }
+
+        if (restockPhase == 0) {
+            ItemStack target = handler.getSlot(targetSlot).getStack();
+
+            String filter = MacroStep.normalizeItemId(current.itemFilter);
+            if (filter.isEmpty()) {
+                if (!target.isEmpty()) {
+                    filter = idOf(target);
+                } else if (lastHotbarItemId[hotbarIdx] != null) {
+                    filter = lastHotbarItemId[hotbarIdx];
+                } else {
+                    return true; // nothing known to restock with
+                }
+            }
+
+            boolean targetMatches = !target.isEmpty() && matchesFilter(target, filter);
+            if (targetMatches && target.getCount() >= target.getMaxCount()) {
+                return true; // already full
+            }
+
+            int source = findRestockSource(handler, target, targetMatches, filter);
+            if (source < 0) {
+                return true; // nothing (more) to restock with
+            }
+
+            if (targetMatches) {
+                restockSource = source;
+                restockClick(client, player, handler, source, 0, SlotActionType.PICKUP); // pick the stack up
+                restockPhase = 1;
+            } else {
+                // empty slot, or holds something else: swap the stack straight into the hotbar slot
+                restockClick(client, player, handler, source, hotbarIdx, SlotActionType.SWAP);
+                restockPhase = 0; // re-evaluate next tick (may still want a top-up)
+            }
+            return false;
+        } else if (restockPhase == 1) {
+            restockClick(client, player, handler, targetSlot, 0, SlotActionType.PICKUP); // merge onto the hotbar stack
+            restockPhase = 2;
+            return false;
+        } else {
+            if (!handler.getCursorStack().isEmpty() && restockSource >= 0) {
+                restockClick(client, player, handler, restockSource, 0, SlotActionType.PICKUP); // return the leftover
+            }
+            restockPhase = 0;
+            return false;
+        }
+    }
+
+    private void restockClick(MinecraftClient client, ClientPlayerEntity player, ScreenHandler handler,
+                              int slot, int button, SlotActionType type) {
+        restockClicks++;
+        client.interactionManager.clickSlot(handler.syncId, slot, button, type, player);
+    }
+
+    private int findRestockSource(ScreenHandler handler, ItemStack target, boolean targetMatches, String filter) {
+        for (int i = MAIN_INV_FIRST; i <= MAIN_INV_LAST && i < handler.slots.size(); i++) {
+            ItemStack s = handler.getSlot(i).getStack();
+            if (s.isEmpty() || !matchesFilter(s, filter)) {
+                continue;
+            }
+            if (targetMatches && !ItemStack.areItemsAndComponentsEqual(target, s)) {
+                continue; // cannot merge stacks that differ in components (enchantments, names...)
+            }
+            return i;
+        }
+        return -1;
+    }
+
+    // =====================================================================================
+    // Item helpers
+    // =====================================================================================
+
+    private void recordHotbar(ClientPlayerEntity player) {
+        PlayerInventory inv = player.getInventory();
+        for (int i = 0; i < 9; i++) {
+            ItemStack s = inv.getStack(i);
+            if (!s.isEmpty()) {
+                lastHotbarItemId[i] = idOf(s);
+            }
+        }
+    }
+
+    private static String idOf(ItemStack stack) {
+        return Registries.ITEM.getId(stack.getItem()).toString();
+    }
+
+    /** @param normalizedFilter null / empty = any non-empty stack */
+    private static boolean matchesFilter(ItemStack stack, String normalizedFilter) {
+        if (stack.isEmpty()) {
+            return false;
+        }
+        return normalizedFilter == null || normalizedFilter.isEmpty() || idOf(stack).equals(normalizedFilter);
+    }
+}
