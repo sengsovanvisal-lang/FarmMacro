@@ -13,6 +13,7 @@ import net.minecraft.registry.Registries;
 import net.minecraft.screen.Generic3x3ContainerScreenHandler;
 import net.minecraft.screen.GenericContainerScreenHandler;
 import net.minecraft.screen.HopperScreenHandler;
+import net.minecraft.screen.PlayerScreenHandler;
 import net.minecraft.screen.ScreenHandler;
 import net.minecraft.screen.ShulkerBoxScreenHandler;
 import net.minecraft.screen.slot.Slot;
@@ -56,6 +57,10 @@ public final class MacroEngine {
     private static final int CHEST_INTERVAL_TICKS = 3;
     /** TAKE_FROM_CONTAINER: one slot per client tick. */
     private static final int TAKE_INTERVAL_TICKS = 1;
+    /** PUT_ALL_IN_CONTAINER / PUT_ONE_IN_CONTAINER: one deposit click every 2 client ticks. */
+    private static final int PUT_INTERVAL_TICKS = 2;
+    /** Container-wait timeouts are never shorter than one client tick (50 ms). */
+    private static final long MIN_TIMEOUT_NANOS = 50_000_000L;
     /** Ticks to wait after a container opens so the server's slot contents have arrived. */
     private static final int CONTAINER_SYNC_GRACE_TICKS = 5;
     /** Completion-driven steps with duration 0 wait this long before giving up. */
@@ -143,6 +148,9 @@ public final class MacroEngine {
 
     // DROP_ITEM
     private boolean dropDone;
+
+    // PUT_ONE_IN_CONTAINER
+    private boolean depositDone;
 
     // last non-empty item id seen per hotbar slot (default filter for RESTOCK_HOTBAR)
     private final String[] lastHotbarItemId = new String[9];
@@ -506,6 +514,19 @@ public final class MacroEngine {
                     }
                     return;
                 }
+                case PUT_ONE_IN_CONTAINER -> {
+                    if (tickDeposit(client, player, elapsed, total, false, null)) {
+                        advance(client, now, false);
+                    }
+                    return;
+                }
+                case PUT_ALL_IN_CONTAINER -> {
+                    String putFilter = MacroStep.normalizeItemId(step.itemFilter);
+                    if (tickDeposit(client, player, elapsed, total, true, putFilter.isEmpty() ? null : putFilter)) {
+                        advance(client, now, false);
+                    }
+                    return;
+                }
                 case RESTOCK_HOTBAR -> {
                     if (tickRestock(client, player, elapsed, total)) {
                         advance(client, now, false);
@@ -646,6 +667,7 @@ public final class MacroEngine {
         restockSource = -1;
         restockClicks = 0;
         dropDone = false;
+        depositDone = false;
 
         ClientPlayerEntity player = client.player;
         if (current.type == null || player == null) {
@@ -829,6 +851,85 @@ public final class MacroEngine {
                 || handler instanceof ShulkerBoxScreenHandler
                 || handler instanceof HopperScreenHandler
                 || handler instanceof Generic3x3ContainerScreenHandler;
+    }
+
+    // =====================================================================================
+    // PUT_ONE_IN_CONTAINER / PUT_ALL_IN_CONTAINER
+    // =====================================================================================
+
+    /**
+     * Deposits from the player's own 36 inventory slots into the open container.
+     *
+     * Slot layout of any open (non-player) screen handler: container slots are 0 .. containerSize-1, followed by
+     * the player's 27 main slots and 9 hotbar slots at containerSize .. containerSize+35. ONLY that last range is
+     * ever touched: armor, offhand and crafting slots are never clicked (and every slot is additionally checked to
+     * be backed by the player's own inventory).
+     *
+     * PUT_ALL: quick-moves each of the 36 slots (optionally only items matching filter), one click per interval.
+     * PUT_ONE: quick-moves the stack in one chosen slot (MacroStep.sourceSlot, relative 0..35), once.
+     * The step's duration is the maximum time to wait for the container to open (never less than one tick).
+     *
+     * @param filter normalized item id for PUT_ALL, or null for "everything"
+     * @return true when this step is finished (deposit done, or no container opened in time).
+     */
+    private boolean tickDeposit(MinecraftClient client, ClientPlayerEntity player, long elapsedNanos, long totalNanos,
+                                boolean putAll, String filter) {
+        if (client == null || player == null || client.interactionManager == null) {
+            return true;
+        }
+        long timeoutNanos = totalNanos > 0L
+                ? Math.max(totalNanos, MIN_TIMEOUT_NANOS)
+                : DEFAULT_TIMEOUT_MS * 1_000_000L;
+        ScreenHandler handler = player.currentScreenHandler;
+
+        if (!(client.currentScreen instanceof HandledScreen<?>)
+                || handler instanceof PlayerScreenHandler
+                || !isTransferableContainer(handler)) {
+            // No suitable container open (yet): wait for the preceding right-click to open it, up to the timeout.
+            return elapsedNanos >= timeoutNanos;
+        }
+        if (containerOpenTicks < CONTAINER_SYNC_GRACE_TICKS) {
+            containerOpenTicks++;
+            return false;
+        }
+        if (++ticksSinceClick < PUT_INTERVAL_TICKS) {
+            return false;
+        }
+        ticksSinceClick = 0;
+
+        int containerSize = handler.slots.size() - PLAYER_INVENTORY_SLOTS;
+        if (containerSize < 1) {
+            return true; // not the layout we expect: do nothing rather than guess
+        }
+        int start = containerSize;
+        int end = Math.min(handler.slots.size(), containerSize + PLAYER_INVENTORY_SLOTS);
+        PlayerInventory playerInv = player.getInventory();
+
+        if (putAll) {
+            while (transferCursor < end - start) {
+                int idx = start + transferCursor++;
+                Slot slot = handler.slots.get(idx);
+                if (slot.inventory == playerInv && slot.hasStack() && matchesFilter(slot.getStack(), filter)) {
+                    client.interactionManager.clickSlot(handler.syncId, idx, 0, SlotActionType.QUICK_MOVE, player);
+                    return false; // one slot per interval
+                }
+            }
+        } else if (!depositDone) {
+            depositDone = true;
+            int idx = start + Math.max(0, Math.min(35, current.sourceSlot));
+            if (idx >= start && idx < end) {
+                Slot slot = handler.slots.get(idx);
+                if (slot.inventory == playerInv && slot.hasStack()) {
+                    client.interactionManager.clickSlot(handler.syncId, idx, 0, SlotActionType.QUICK_MOVE, player);
+                }
+            }
+            return false; // finish on the next interval so the click is sent before any close
+        }
+
+        if (current.closeAfterTransfer) {
+            player.closeHandledScreen();
+        }
+        return true;
     }
 
     // =====================================================================================

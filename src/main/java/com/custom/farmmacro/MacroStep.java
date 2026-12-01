@@ -31,6 +31,9 @@ public class MacroStep {
         RESTOCK_HOTBAR("Restock Hotbar"),
         TAKE_FROM_CONTAINER("Take From Container"),
         DROP_ITEM("Drop Item"),
+        // ---- v2.1 values ----
+        PUT_ONE_IN_CONTAINER("Put One In Container"),
+        PUT_ALL_IN_CONTAINER("Dump All To Container"),
         // ---- v1 value kept last in the cycle ----
         WAIT("Wait");
 
@@ -62,7 +65,8 @@ public class MacroStep {
 
         /** "Close After" toggle. */
         public boolean usesClose() {
-            return this == CHEST_QUICK_MOVE_ALL || this == TAKE_FROM_CONTAINER;
+            return this == CHEST_QUICK_MOVE_ALL || this == TAKE_FROM_CONTAINER
+                    || this == PUT_ONE_IN_CONTAINER || this == PUT_ALL_IN_CONTAINER;
         }
 
         public boolean usesSlot() {
@@ -75,7 +79,12 @@ public class MacroStep {
         }
 
         public boolean usesFilter() {
-            return this == RESTOCK_HOTBAR || this == TAKE_FROM_CONTAINER;
+            return this == RESTOCK_HOTBAR || this == TAKE_FROM_CONTAINER || this == PUT_ALL_IN_CONTAINER;
+        }
+
+        /** PUT_ONE_IN_CONTAINER: relative player-inventory slot 0..35 (0-26 main inventory, 27-35 hotbar 1-9). */
+        public boolean usesSourceSlot() {
+            return this == PUT_ONE_IN_CONTAINER;
         }
 
         public boolean usesDropMode() {
@@ -109,6 +118,13 @@ public class MacroStep {
     /** PRESS_ENTER: "/command ..." or a chat message. Blank = press Enter on the open screen. */
     public String text = "";
 
+    // ---- v2.1 fields ----
+    /**
+     * PUT_ONE_IN_CONTAINER: relative index 0..35 into the player's 27 main inventory slots + 9 hotbar slots
+     * (0-26 = main inventory top-left to bottom-right, 27-35 = hotbar slots 1-9), in the order a container GUI shows them.
+     */
+    public int sourceSlot = 0;
+
     public MacroStep() {
     }
 
@@ -126,6 +142,7 @@ public class MacroStep {
         c.itemFilter = itemFilter;
         c.dropFullStack = dropFullStack;
         c.text = text;
+        c.sourceSlot = sourceSlot;
         return c;
     }
 
@@ -144,6 +161,7 @@ public class MacroStep {
         }
         targetPitch = Float.isFinite(targetPitch) ? MathHelper.clamp(targetPitch, -90f, 90f) : 0f;
 
+        sourceSlot = Math.max(0, Math.min(35, sourceSlot));
         hotbarSlot = Math.max(0, Math.min(9, hotbarSlot));
         if (!type.slotAllowsCurrent() && type.usesSlot() && hotbarSlot == 0) {
             hotbarSlot = 1; // HOTBAR_SLOT needs a concrete slot
@@ -178,7 +196,10 @@ public class MacroStep {
         return switch (type) {
             case LOOK_AT -> String.format(Locale.ROOT, "yaw %.1f, pitch %.1f", targetYaw, targetPitch);
             case CHEST_QUICK_MOVE_ALL -> closeAfterTransfer ? "close after" : "keep open";
-            case TAKE_FROM_CONTAINER -> (itemFilter == null || itemFilter.isEmpty() ? "all items" : shortId(itemFilter))
+            case TAKE_FROM_CONTAINER, PUT_ALL_IN_CONTAINER ->
+                    (itemFilter == null || itemFilter.isEmpty() ? "all items" : shortId(itemFilter))
+                            + (closeAfterTransfer ? ", close after" : ", keep open");
+            case PUT_ONE_IN_CONTAINER -> "slot " + sourceSlot + (sourceSlot >= 27 ? " (hotbar " + (sourceSlot - 26) + ")" : "")
                     + (closeAfterTransfer ? ", close after" : ", keep open");
             case HOTBAR_SLOT -> "slot " + hotbarSlot;
             case RESTOCK_HOTBAR -> slotText() + ", "

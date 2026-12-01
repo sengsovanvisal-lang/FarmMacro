@@ -58,6 +58,9 @@ public class FarmMacroScreen extends Screen {
     private boolean dropFullStack = false;
     private String commandText = "";
     private int editingIndex = -1;
+    /** PUT_ONE_IN_CONTAINER: true = pick from the hotbar (1-9), false = main inventory (1-27). */
+    private boolean putHotbar = true;
+    private String putSlotText = "1";
 
     private String presetName = "";
     private int page = 0;
@@ -259,7 +262,27 @@ public class FarmMacroScreen extends Screen {
         } else if (selectedType == MacroStep.ActionType.CHEST_QUICK_MOVE_ALL) {
             int w = Math.min(120, paramRight - px);
             this.addDrawableChild(button(closeAfterLabel(w), px, Y_EDIT2, w, b -> toggleCloseAfter(b, w)));
-        } else if (selectedType == MacroStep.ActionType.TAKE_FROM_CONTAINER) {
+        } else if (selectedType == MacroStep.ActionType.PUT_ONE_IN_CONTAINER) {
+            int areaW = 96;
+            int slotBoxW = 30;
+            this.addDrawableChild(button(fit(putHotbar ? "Slot: Hotbar" : "Slot: Inventory", putHotbar ? "Hotbar" : "Inv", areaW),
+                    px, Y_EDIT2, areaW, b -> {
+                putHotbar = !putHotbar;
+                this.clearAndInit();
+            }));
+            px += areaW + GAP;
+            TextFieldWidget slotBox = new TextFieldWidget(this.textRenderer, px, Y_EDIT2, slotBoxW, BTN_H, Text.literal("Slot number"));
+            slotBox.setMaxLength(2);
+            slotBox.setTextPredicate(s -> s.matches("[0-9]*"));
+            slotBox.setText(putSlotText);
+            slotBox.setChangedListener(s -> putSlotText = s);
+            this.addDrawableChild(slotBox);
+            hints.add(new Hint(slotBox, putHotbar ? "1-9" : "1-27", px + 4, Y_EDIT2 + 5));
+            px += slotBoxW + GAP;
+            int closeW = Math.max(44, paramRight - px);
+            this.addDrawableChild(button(closeAfterLabel(closeW), px, Y_EDIT2, closeW, b -> toggleCloseAfter(b, closeW)));
+        } else if (selectedType == MacroStep.ActionType.TAKE_FROM_CONTAINER
+                || selectedType == MacroStep.ActionType.PUT_ALL_IN_CONTAINER) {
             int w = Math.min(112, paramRight - px);
             this.addDrawableChild(button(closeAfterLabel(w), px, Y_EDIT2, w, b -> toggleCloseAfter(b, w)));
             px += w + GAP;
@@ -582,6 +605,8 @@ public class FarmMacroScreen extends Screen {
         capturedPitch = s.targetPitch;
         closeAfterTransfer = s.closeAfterTransfer;
         slotChoice = s.hotbarSlot;
+        putHotbar = s.sourceSlot >= 27;
+        putSlotText = String.valueOf(putHotbar ? s.sourceSlot - 26 : s.sourceSlot + 1);
         filterText = s.itemFilter == null ? "" : s.itemFilter;
         dropFullStack = s.dropFullStack;
         commandText = s.text == null ? "" : s.text;
@@ -669,6 +694,21 @@ public class FarmMacroScreen extends Screen {
         }
         if (selectedType.usesDropMode()) {
             step.dropFullStack = dropFullStack;
+        }
+        if (selectedType.usesSourceSlot()) {
+            int n;
+            try {
+                n = Integer.parseInt(putSlotText.trim());
+            } catch (NumberFormatException e) {
+                setFeedback("Enter the slot number (hotbar 1-9, inventory 1-27).", COLOR_RED);
+                return null;
+            }
+            int max = putHotbar ? 9 : 27;
+            if (n < 1 || n > max) {
+                setFeedback("Slot must be 1-" + max + " for the " + (putHotbar ? "hotbar." : "main inventory."), COLOR_RED);
+                return null;
+            }
+            step.sourceSlot = putHotbar ? 27 + (n - 1) : (n - 1);
         }
         if (selectedType.usesText()) {
             String t = commandText == null ? "" : commandText.trim();
@@ -774,6 +814,8 @@ public class FarmMacroScreen extends Screen {
             case DROP_ITEM -> "Drops 1 item or the whole stack from the chosen slot.";
             case OPEN_INVENTORY -> "Opens the inventory, or closes an open inventory / container.";
             case PRESS_ENTER -> "Starts with / = command, otherwise chat. Blank = Enter key on the open screen.";
+            case PUT_ONE_IN_CONTAINER -> "Shift-clicks the stack in that slot into the open container. Duration = max wait for it.";
+            case PUT_ALL_IN_CONTAINER -> "Quick-moves your 27 inventory + 9 hotbar slots in (blank filter = everything).";
             case RIGHT_CLICK_WORLD, LEFT_CLICK_WORLD, CLOSE_SCREEN -> "Acts once, then waits out the remaining duration.";
             default -> "";
         };
