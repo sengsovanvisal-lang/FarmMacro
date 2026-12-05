@@ -45,6 +45,8 @@ public final class MacroConfigManager {
         boolean loopEnabled = false;
         List<MacroStep> steps = new ArrayList<>();
         MacroEngine.FailSafeSettings failSafe = new MacroEngine.FailSafeSettings();
+        /** v2.2. Missing in older files: the defaults (auto-eat OFF) are kept. */
+        MacroEngine.AutoEatSettings autoEat = new MacroEngine.AutoEatSettings();
     }
 
     /** On-disk shape of one preset file. */
@@ -138,6 +140,11 @@ public final class MacroConfigManager {
             } else {
                 engine.setFailSafe(new MacroEngine.FailSafeSettings());
             }
+            if (data.autoEat != null) {
+                engine.setAutoEat(data.autoEat);
+            } else {
+                engine.setAutoEat(new MacroEngine.AutoEatSettings());
+            }
             return null;
         } catch (IOException | JsonParseException e) {
             LOGGER.warn("Failed to read {}", path, e);
@@ -151,6 +158,7 @@ public final class MacroConfigManager {
         data.loopEnabled = engine.isLoopEnabled();
         data.steps = new ArrayList<>(engine.getSteps());
         data.failSafe = engine.getFailSafe();
+        data.autoEat = engine.getAutoEat();
         return writeJson(getPath(), GSON.toJson(data));
     }
 

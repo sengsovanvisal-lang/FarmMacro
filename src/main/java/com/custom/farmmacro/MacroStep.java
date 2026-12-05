@@ -2,6 +2,8 @@ package com.custom.farmmacro;
 
 import net.minecraft.util.math.MathHelper;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -17,6 +19,8 @@ public class MacroStep {
         WALK_BACKWARD("Walk Backward"),
         STRAFE_LEFT("Strafe Left"),
         STRAFE_RIGHT("Strafe Right"),
+        HOLD_JUMP("Hold Jump"), // v2.2: holds the jump key; can run "With Prev" like walk / strafe / hold-click
+        JUMP_ONCE("Jump Once"), // v2.2: ONE jump (single key pulse at the start of the step); can run "With Prev"
         LOOK_AT("Look At"),
         RIGHT_CLICK_WORLD("Right Click"),
         LEFT_CLICK_WORLD("Left Click"),
@@ -34,6 +38,9 @@ public class MacroStep {
         // ---- v2.1 values ----
         PUT_ONE_IN_CONTAINER("Put One In Container"),
         PUT_ALL_IN_CONTAINER("Dump All To Container"),
+        // ---- v2.2 values ----
+        FILL_CONTAINER_UNTIL_FULL("Fill Until Full"),
+        CLICK_MENU_SLOT("Click Menu Slot"),
         // ---- v1 value kept last in the cycle ----
         WAIT("Wait");
 
@@ -66,7 +73,8 @@ public class MacroStep {
         /** "Close After" toggle. */
         public boolean usesClose() {
             return this == CHEST_QUICK_MOVE_ALL || this == TAKE_FROM_CONTAINER
-                    || this == PUT_ONE_IN_CONTAINER || this == PUT_ALL_IN_CONTAINER;
+                    || this == PUT_ONE_IN_CONTAINER || this == PUT_ALL_IN_CONTAINER
+                    || this == FILL_CONTAINER_UNTIL_FULL || this == CLICK_MENU_SLOT;
         }
 
         public boolean usesSlot() {
@@ -79,7 +87,8 @@ public class MacroStep {
         }
 
         public boolean usesFilter() {
-            return this == RESTOCK_HOTBAR || this == TAKE_FROM_CONTAINER || this == PUT_ALL_IN_CONTAINER;
+            return this == RESTOCK_HOTBAR || this == TAKE_FROM_CONTAINER || this == PUT_ALL_IN_CONTAINER
+                    || this == FILL_CONTAINER_UNTIL_FULL;
         }
 
         /** PUT_ONE_IN_CONTAINER: relative player-inventory slot 0..35 (0-26 main inventory, 27-35 hotbar 1-9). */
@@ -94,11 +103,44 @@ public class MacroStep {
         public boolean usesText() {
             return this == PRESS_ENTER;
         }
+
+        // ---- v2.2 ----
+
+        /** Movement / held-click steps: the ONLY steps that may run together ("With Previous"). */
+        public boolean isChannel() {
+            return this == WALK_FORWARD || this == WALK_BACKWARD || this == STRAFE_LEFT || this == STRAFE_RIGHT
+                    || this == HOLD_JUMP || this == JUMP_ONCE || this == HOLD_LEFT_CLICK || this == HOLD_RIGHT_CLICK;
+        }
+
+        /** Sprint toggle (sprint only matters while walking forward). */
+        public boolean usesSprint() {
+            return this == WALK_FORWARD;
+        }
+
+        /** Fast Move toggle for the multi-slot container transfers. */
+        public boolean usesFast() {
+            return this == CHEST_QUICK_MOVE_ALL || this == TAKE_FROM_CONTAINER || this == PUT_ALL_IN_CONTAINER
+                    || this == FILL_CONTAINER_UNTIL_FULL;
+        }
+
+        /** CLICK_MENU_SLOT: container slot index + left / right click. */
+        public boolean usesMenuSlot() {
+            return this == CLICK_MENU_SLOT;
+        }
+
+        /** FILL_CONTAINER_UNTIL_FULL: how long to wait for more items to arrive. */
+        public boolean usesFillTimeout() {
+            return this == FILL_CONTAINER_UNTIL_FULL;
+        }
     }
 
     /** Hard cap (7 days) so durationMs * 1_000_000 can never overflow a long. */
     public static final long MAX_DURATION_MS = 7L * 24L * 60L * 60L * 1000L;
     public static final int MAX_TEXT_LENGTH = 256;
+    /** Hard cap for per-step timing randomization (3 client ticks). */
+    public static final int MAX_JITTER_MS = 150;
+    /** Largest chest-style menu has 6 rows = 54 slots (indices 0..53). */
+    public static final int MAX_MENU_SLOT = 53;
     private static final long MS_PER_TICK = 50L;
 
     // ---- v1 fields ----
@@ -125,6 +167,24 @@ public class MacroStep {
      */
     public int sourceSlot = 0;
 
+    // ---- v2.2 fields (old configs simply keep these defaults) ----
+    /** Movement / hold-click steps only: run together with the previous step instead of after it. */
+    public boolean withPrevious = false;
+    /** WALK_FORWARD only: also hold the sprint key. */
+    public boolean sprint = false;
+    /** Container transfers: several clicks per tick and a shorter open wait instead of the paced default. */
+    public boolean fastMove = false;
+    /** Adds a random extra delay of 0..jitterMs to this step (never shortens it). Off by default. */
+    public boolean randomize = false;
+    /** Upper bound of the random extra delay, 0..MAX_JITTER_MS. */
+    public int jitterMs = 100;
+    /** CLICK_MENU_SLOT: 0-based container slot (0 = top-left, row by row). */
+    public int menuSlot = 0;
+    /** CLICK_MENU_SLOT: false = left click, true = right click. */
+    public boolean rightClickSlot = false;
+    /** FILL_CONTAINER_UNTIL_FULL: max time to wait for more matching items once the container is open (0 = do not wait). */
+    public long fillTimeoutMs = 30_000L;
+
     public MacroStep() {
     }
 
@@ -143,6 +203,14 @@ public class MacroStep {
         c.dropFullStack = dropFullStack;
         c.text = text;
         c.sourceSlot = sourceSlot;
+        c.withPrevious = withPrevious;
+        c.sprint = sprint;
+        c.fastMove = fastMove;
+        c.randomize = randomize;
+        c.jitterMs = jitterMs;
+        c.menuSlot = menuSlot;
+        c.rightClickSlot = rightClickSlot;
+        c.fillTimeoutMs = fillTimeoutMs;
         return c;
     }
 
@@ -174,6 +242,20 @@ public class MacroStep {
         if (text.length() > MAX_TEXT_LENGTH) {
             text = text.substring(0, MAX_TEXT_LENGTH);
         }
+
+        // v2.2
+        jitterMs = Math.max(0, Math.min(MAX_JITTER_MS, jitterMs));
+        menuSlot = Math.max(0, Math.min(MAX_MENU_SLOT, menuSlot));
+        fillTimeoutMs = Math.max(0L, Math.min(fillTimeoutMs, MAX_DURATION_MS));
+        if (!type.isChannel()) {
+            withPrevious = false;
+        }
+        if (!type.usesSprint()) {
+            sprint = false;
+        }
+        if (!type.usesFast()) {
+            fastMove = false;
+        }
         return true;
     }
 
@@ -186,8 +268,10 @@ public class MacroStep {
         StringBuilder sb = new StringBuilder();
         sb.append(type.name()).append(" - ").append(formatDuration(durationMs));
         String extra = describeExtra();
-        if (!extra.isEmpty()) {
-            sb.append(" (").append(extra).append(')');
+        String mods = describeModifiers();
+        String joined = extra.isEmpty() ? mods : (mods.isEmpty() ? extra : extra + ", " + mods);
+        if (!joined.isEmpty()) {
+            sb.append(" (").append(joined).append(')');
         }
         return sb.toString();
     }
@@ -200,6 +284,12 @@ public class MacroStep {
                     (itemFilter == null || itemFilter.isEmpty() ? "all items" : shortId(itemFilter))
                             + (closeAfterTransfer ? ", close after" : ", keep open");
             case PUT_ONE_IN_CONTAINER -> "slot " + sourceSlot + (sourceSlot >= 27 ? " (hotbar " + (sourceSlot - 26) + ")" : "")
+                    + (closeAfterTransfer ? ", close after" : ", keep open");
+            case FILL_CONTAINER_UNTIL_FULL ->
+                    (itemFilter == null || itemFilter.isEmpty() ? "all items" : shortId(itemFilter))
+                            + ", wait " + formatDuration(fillTimeoutMs)
+                            + (closeAfterTransfer ? ", close after" : ", keep open");
+            case CLICK_MENU_SLOT -> "slot " + menuSlot + ", " + (rightClickSlot ? "right" : "left") + " click"
                     + (closeAfterTransfer ? ", close after" : ", keep open");
             case HOTBAR_SLOT -> "slot " + hotbarSlot;
             case RESTOCK_HOTBAR -> slotText() + ", "
@@ -214,6 +304,24 @@ public class MacroStep {
             }
             default -> "";
         };
+    }
+
+    /** v2.2 per-step modifiers, e.g. "with prev, sprint, +0-100ms". */
+    private String describeModifiers() {
+        List<String> m = new ArrayList<>();
+        if (withPrevious && type.isChannel()) {
+            m.add("with prev");
+        }
+        if (sprint && type.usesSprint()) {
+            m.add("sprint");
+        }
+        if (fastMove && type.usesFast()) {
+            m.add("fast");
+        }
+        if (randomize) {
+            m.add("+0-" + jitterMs + "ms");
+        }
+        return String.join(", ", m);
     }
 
     private String slotText() {

@@ -25,12 +25,10 @@ public class FarmMacroScreen extends Screen {
     private static final int Y_BAR = 16;
     private static final int Y_PRESET = 38;
     private static final int Y_FAILSAFE = 60;
-    private static final int Y_EDIT_LABEL = 81;
-    private static final int Y_EDIT1 = 91;
-    private static final int Y_EDIT2 = 113;
-    private static final int Y_INFO = 134;
-    private static final int Y_HEADER = 146;
-    private static final int LIST_TOP = 157;
+    /** Optional settings row (low-health logout / auto-eat), shown with the top bar's Settings button. */
+    private static final int Y_SETTINGS = 82;
+    /** Editor label row while the settings row is hidden; the settings row pushes everything below down by ROW_H. */
+    private static final int Y_EDIT_BASE = 81;
 
     private static final int COLOR_WHITE = 0xFFFFFFFF;
     private static final int COLOR_GRAY = 0xFFAAAAAA;
@@ -44,14 +42,19 @@ public class FarmMacroScreen extends Screen {
     private record Hint(TextFieldWidget box, String text, int x, int y) {
     }
 
+    /** Gray caption drawn next to a text field (fail-safe, settings and modifier rows). */
+    private record Label(String text, int x, int y) {
+    }
+
     private final MacroEngine engine = MacroEngine.get();
 
     // ---- editor state that must survive init() (resize / rebuild) ----
     private MacroStep.ActionType selectedType = MacroStep.ActionType.WAIT;
     private boolean unitMinutes = false;
     private String durationText = "1";
-    private float capturedYaw = 0f;
-    private float capturedPitch = 0f;
+    /** LOOK_AT: exact angles as typed (Capture Look fills them in). */
+    private String yawText = "0";
+    private String pitchText = "0";
     private boolean closeAfterTransfer = true;
     private int slotChoice = 0;
     private String filterText = "";
@@ -61,28 +64,46 @@ public class FarmMacroScreen extends Screen {
     /** PUT_ONE_IN_CONTAINER: true = pick from the hotbar (1-9), false = main inventory (1-27). */
     private boolean putHotbar = true;
     private String putSlotText = "1";
+    // ---- v2.2 editor state ----
+    private boolean withPrevious = false;
+    private boolean sprint = false;
+    private boolean fastMove = false;
+    private boolean randomize = false;
+    private int jitterMs = 100;
+    private String menuSlotText = "0";
+    private boolean rightClickSlot = false;
+    private String fillTimeoutText = "30";
 
     private String presetName = "";
     private int page = 0;
     private String feedback = "";
     private int feedbackColor = COLOR_GRAY;
+    private boolean showSettings = false;
+    /** 0 = low-health logout, 1 = auto-eat. */
+    private int settingsTab = 0;
 
     // ---- widgets / layout (rebuilt in init()) ----
     private ButtonWidget startStopButton;
     private TextFieldWidget presetBox;
     private final List<Hint> hints = new ArrayList<>();
+    private final List<Label> labels = new ArrayList<>();
     private int contentX;
     private int contentW;
     private int rowsPerPage = 1;
-    private int fsLabel1X;
-    private int fsLabel2X;
+    private int yEditLabel;
+    private int yEdit1;
+    private int yEdit2;
+    private int yEdit3;
+    private int yInfo;
+    private int yHeader;
+    private int listTop;
 
     public FarmMacroScreen() {
         super(Text.literal("Farm Macro"));
         ClientPlayerEntity p = MinecraftClient.getInstance().player;
         if (p != null) {
-            capturedYaw = p.getYaw();
-            capturedPitch = MathHelper.clamp(p.getPitch(), -90f, 90f);
+            yawText = trimFloat(MathHelper.wrapDegrees(p.getYaw()));
+            pitchText = trimFloat(MathHelper.clamp(p.getPitch(), -90f, 90f));
         }
     }
 
@@ -104,27 +125,42 @@ public class FarmMacroScreen extends Screen {
     @Override
     protected void init() {
         hints.clear();
+        labels.clear();
         contentW = Math.min(this.width - 16, 440);
         contentX = (this.width - contentW) / 2;
         int right = contentX + contentW;
 
+        // The optional settings row pushes the editor and the step list down by one row.
+        int base = Y_EDIT_BASE + (showSettings ? ROW_H : 0);
+        yEditLabel = base;
+        yEdit1 = base + 10;
+        yEdit2 = base + 32;
+        yEdit3 = base + 54;
+        yInfo = base + 75;
+        yHeader = base + 87;
+        listTop = base + 98;
+
         buildTopBar();
         buildPresetRow();
         buildFailSafeRow();
+        if (showSettings) {
+            buildSettingsRow();
+        }
         buildEditorRows(right);
+        buildModifierRow();
         buildStepList(right);
     }
 
     private void buildTopBar() {
-        int barW = (contentW - 3 * GAP) / 4;
+        int barW = (contentW - 4 * GAP) / 5;
         int x = contentX;
 
         startStopButton = this.addDrawableChild(button(startStopLabel(), x, Y_BAR, barW, b -> toggleMacro()));
         x += barW + GAP;
 
-        this.addDrawableChild(button(loopLabel(), x, Y_BAR, barW, b -> {
+        this.addDrawableChild(button(loopLabel(barW), x, Y_BAR, barW, b -> {
             engine.setLoopEnabled(!engine.isLoopEnabled());
-            b.setMessage(Text.literal(loopLabel()));
+            b.setMessage(Text.literal(loopLabel(barW)));
         }));
         x += barW + GAP;
 
@@ -132,6 +168,13 @@ public class FarmMacroScreen extends Screen {
         x += barW + GAP;
 
         this.addDrawableChild(button(fit("Load Config", "Load", barW), x, Y_BAR, barW, b -> loadNow()));
+        x += barW + GAP;
+
+        this.addDrawableChild(button(showSettings ? fit("Hide Settings", "Hide", barW) : fit("Settings", "Set", barW),
+                x, Y_BAR, barW, b -> {
+            showSettings = !showSettings;
+            this.clearAndInit();
+        }));
     }
 
     private void buildPresetRow() {
@@ -174,7 +217,7 @@ public class FarmMacroScreen extends Screen {
         x += toggleW + GAP + 2;
 
         String durLabel = "Min uses:";
-        fsLabel1X = x;
+        labels.add(new Label(durLabel, x, Y_FAILSAFE + 5));
         x += this.textRenderer.getWidth(durLabel) + 4;
         TextFieldWidget durBox = new TextFieldWidget(this.textRenderer, x, Y_FAILSAFE, 38, BTN_H, Text.literal("Min durability"));
         durBox.setMaxLength(5);
@@ -191,7 +234,7 @@ public class FarmMacroScreen extends Screen {
         x += 38 + 10;
 
         String hpLabel = "Min HP:";
-        fsLabel2X = x;
+        labels.add(new Label(hpLabel, x, Y_FAILSAFE + 5));
         x += this.textRenderer.getWidth(hpLabel) + 4;
         TextFieldWidget hpBox = new TextFieldWidget(this.textRenderer, x, Y_FAILSAFE, 38, BTN_H, Text.literal("Min health"));
         hpBox.setMaxLength(5);
@@ -207,6 +250,87 @@ public class FarmMacroScreen extends Screen {
         this.addDrawableChild(hpBox);
     }
 
+    /** Optional row below the fail-safes: low-health logout (tab 0) and auto-eat (tab 1). */
+    private void buildSettingsRow() {
+        int x = contentX;
+        int y = Y_SETTINGS;
+        int tabW = 66;
+
+        this.addDrawableChild(button(settingsTab == 0 ? "Logout >" : "Auto-Eat >", x, y, tabW, b -> {
+            settingsTab = (settingsTab + 1) % 2;
+            this.clearAndInit();
+        }));
+        x += tabW + GAP;
+
+        if (settingsTab == 0) {
+            MacroEngine.FailSafeSettings fs = engine.getFailSafe();
+            int toggleW = 116;
+            this.addDrawableChild(button(logoutLabel(toggleW), x, y, toggleW, b -> {
+                MacroEngine.FailSafeSettings f = engine.getFailSafe();
+                f.lowHealthDisconnect = !f.lowHealthDisconnect;
+                b.setMessage(Text.literal(logoutLabel(toggleW)));
+                setFeedback(f.lowHealthDisconnect
+                        ? "Logout ON: disconnects at <= " + trimFloat(f.disconnectHearts) + " hearts after real damage (never on teleports, dimension changes or freezes)."
+                        : "Low-health logout OFF.", COLOR_CYAN);
+            }));
+            x += toggleW + GAP + 2;
+
+            String caption = "Hearts:";
+            labels.add(new Label(caption, x, y + 5));
+            x += this.textRenderer.getWidth(caption) + 4;
+            TextFieldWidget heartsBox = new TextFieldWidget(this.textRenderer, x, y, 38, BTN_H, Text.literal("Logout hearts"));
+            heartsBox.setMaxLength(5);
+            heartsBox.setTextPredicate(s -> s.matches("[0-9]*\\.?[0-9]*"));
+            heartsBox.setText(trimFloat(fs.disconnectHearts));
+            heartsBox.setChangedListener(s -> {
+                try {
+                    engine.getFailSafe().disconnectHearts = s.isEmpty() ? 0f : Float.parseFloat(s);
+                } catch (NumberFormatException ignored) {
+                    // keep the previous value until the text is a valid number again
+                }
+            });
+            this.addDrawableChild(heartsBox);
+        } else {
+            MacroEngine.AutoEatSettings ae = engine.getAutoEat();
+            int toggleW = 84;
+            this.addDrawableChild(button(autoEatLabel(toggleW), x, y, toggleW, b -> {
+                MacroEngine.AutoEatSettings a = engine.getAutoEat();
+                a.enabled = !a.enabled;
+                b.setMessage(Text.literal(autoEatLabel(toggleW)));
+                setFeedback(a.enabled
+                        ? "Auto-eat ON: eats the food in hotbar slot " + a.foodSlot + " at hunger <= " + a.hungerThreshold + ". Waits while any menu is open."
+                        : "Auto-eat OFF.", COLOR_CYAN);
+            }));
+            x += toggleW + GAP;
+
+            int slotW = 58;
+            this.addDrawableChild(button("Slot: " + ae.foodSlot, x, y, slotW, b -> {
+                MacroEngine.AutoEatSettings a = engine.getAutoEat();
+                a.foodSlot = a.foodSlot >= 9 ? 1 : a.foodSlot + 1;
+                b.setMessage(Text.literal("Slot: " + a.foodSlot));
+            }));
+            x += slotW + GAP + 2;
+
+            String caption = "Eat at:";
+            labels.add(new Label(caption, x, y + 5));
+            x += this.textRenderer.getWidth(caption) + 4;
+            TextFieldWidget hungerBox = new TextFieldWidget(this.textRenderer, x, y, 28, BTN_H, Text.literal("Hunger threshold"));
+            hungerBox.setMaxLength(2);
+            hungerBox.setTextPredicate(s -> s.matches("[0-9]*"));
+            hungerBox.setText(String.valueOf(ae.hungerThreshold));
+            hungerBox.setChangedListener(s -> {
+                try {
+                    if (!s.isEmpty()) {
+                        engine.getAutoEat().hungerThreshold = Integer.parseInt(s);
+                    }
+                } catch (NumberFormatException ignored) {
+                    // keep the previous value
+                }
+            });
+            this.addDrawableChild(hungerBox);
+        }
+    }
+
     private void buildEditorRows(int right) {
         boolean editing = editingIndex >= 0;
 
@@ -217,19 +341,19 @@ public class FarmMacroScreen extends Screen {
         int typeW = contentW - arrowW - fieldW - unitW - 4 * GAP;
         int x = contentX;
 
-        this.addDrawableChild(button("<", x, Y_EDIT1, arrowW, b -> {
+        this.addDrawableChild(button("<", x, yEdit1, arrowW, b -> {
             selectedType = selectedType.previous();
             this.clearAndInit();
         }));
         x += arrowW + GAP;
 
-        this.addDrawableChild(button(selectedType.label() + " >", x, Y_EDIT1, typeW, b -> {
+        this.addDrawableChild(button(selectedType.label() + " >", x, yEdit1, typeW, b -> {
             selectedType = selectedType.next();
             this.clearAndInit();
         }));
         x += typeW + GAP;
 
-        TextFieldWidget durationField = new TextFieldWidget(this.textRenderer, x, Y_EDIT1, fieldW, BTN_H, Text.literal("Duration"));
+        TextFieldWidget durationField = new TextFieldWidget(this.textRenderer, x, yEdit1, fieldW, BTN_H, Text.literal("Duration"));
         durationField.setMaxLength(12);
         durationField.setTextPredicate(s -> s.matches("[0-9]*[.,]?[0-9]*"));
         durationField.setText(durationText);
@@ -237,7 +361,7 @@ public class FarmMacroScreen extends Screen {
         this.addDrawableChild(durationField);
         x += fieldW + GAP;
 
-        this.addDrawableChild(button(unitMinutes ? "min" : "sec", x, Y_EDIT1, unitW, b -> {
+        this.addDrawableChild(button(unitMinutes ? "min" : "sec", x, yEdit1, unitW, b -> {
             unitMinutes = !unitMinutes;
             b.setMessage(Text.literal(unitMinutes ? "min" : "sec"));
         }));
@@ -250,85 +374,176 @@ public class FarmMacroScreen extends Screen {
 
         String commitLabel = editing ? "Update Step" : "Add Step";
         this.addDrawableChild(button(fit(commitLabel, editing ? "Update" : "Add", commitW),
-                right - commitW, Y_EDIT2, commitW, b -> commitStep()));
+                right - commitW, yEdit2, commitW, b -> commitStep()));
         if (editing) {
-            this.addDrawableChild(button("Cancel", right - commitW - GAP - cancelW, Y_EDIT2, cancelW, b -> cancelEdit()));
+            this.addDrawableChild(button("Cancel", right - commitW - GAP - cancelW, yEdit2, cancelW, b -> cancelEdit()));
         }
 
         int px = contentX;
         if (selectedType.usesLook()) {
             int w = Math.min(120, paramRight - px);
-            this.addDrawableChild(button(fit("Capture Look", "Capture", w), px, Y_EDIT2, w, b -> captureLook()));
+            this.addDrawableChild(button(fit("Capture Look", "Capture", w), px, yEdit2, w, b -> captureLook()));
         } else if (selectedType == MacroStep.ActionType.CHEST_QUICK_MOVE_ALL) {
             int w = Math.min(120, paramRight - px);
-            this.addDrawableChild(button(closeAfterLabel(w), px, Y_EDIT2, w, b -> toggleCloseAfter(b, w)));
+            this.addDrawableChild(button(closeAfterLabel(w), px, yEdit2, w, b -> toggleCloseAfter(b, w)));
         } else if (selectedType == MacroStep.ActionType.PUT_ONE_IN_CONTAINER) {
             int areaW = 96;
             int slotBoxW = 30;
             this.addDrawableChild(button(fit(putHotbar ? "Slot: Hotbar" : "Slot: Inventory", putHotbar ? "Hotbar" : "Inv", areaW),
-                    px, Y_EDIT2, areaW, b -> {
+                    px, yEdit2, areaW, b -> {
                 putHotbar = !putHotbar;
                 this.clearAndInit();
             }));
             px += areaW + GAP;
-            TextFieldWidget slotBox = new TextFieldWidget(this.textRenderer, px, Y_EDIT2, slotBoxW, BTN_H, Text.literal("Slot number"));
+            TextFieldWidget slotBox = new TextFieldWidget(this.textRenderer, px, yEdit2, slotBoxW, BTN_H, Text.literal("Slot number"));
             slotBox.setMaxLength(2);
             slotBox.setTextPredicate(s -> s.matches("[0-9]*"));
             slotBox.setText(putSlotText);
             slotBox.setChangedListener(s -> putSlotText = s);
             this.addDrawableChild(slotBox);
-            hints.add(new Hint(slotBox, putHotbar ? "1-9" : "1-27", px + 4, Y_EDIT2 + 5));
+            hints.add(new Hint(slotBox, putHotbar ? "1-9" : "1-27", px + 4, yEdit2 + 5));
             px += slotBoxW + GAP;
             int closeW = Math.max(44, paramRight - px);
-            this.addDrawableChild(button(closeAfterLabel(closeW), px, Y_EDIT2, closeW, b -> toggleCloseAfter(b, closeW)));
+            this.addDrawableChild(button(closeAfterLabel(closeW), px, yEdit2, closeW, b -> toggleCloseAfter(b, closeW)));
+        } else if (selectedType == MacroStep.ActionType.CLICK_MENU_SLOT) {
+            int clickW = 70;
+            int menuBoxW = 34;
+            this.addDrawableChild(button(rightClickSlot ? "Right Click" : "Left Click", px, yEdit2, clickW, b -> {
+                rightClickSlot = !rightClickSlot;
+                b.setMessage(Text.literal(rightClickSlot ? "Right Click" : "Left Click"));
+            }));
+            px += clickW + GAP;
+            TextFieldWidget menuBox = new TextFieldWidget(this.textRenderer, px, yEdit2, menuBoxW, BTN_H, Text.literal("Menu slot"));
+            menuBox.setMaxLength(2);
+            menuBox.setTextPredicate(s -> s.matches("[0-9]*"));
+            menuBox.setText(menuSlotText);
+            menuBox.setChangedListener(s -> menuSlotText = s);
+            this.addDrawableChild(menuBox);
+            hints.add(new Hint(menuBox, "0-53", px + 4, yEdit2 + 5));
+            px += menuBoxW + GAP;
+            int menuCloseW = Math.max(44, paramRight - px);
+            this.addDrawableChild(button(closeAfterLabel(menuCloseW), px, yEdit2, menuCloseW, b -> toggleCloseAfter(b, menuCloseW)));
         } else if (selectedType == MacroStep.ActionType.TAKE_FROM_CONTAINER
-                || selectedType == MacroStep.ActionType.PUT_ALL_IN_CONTAINER) {
+                || selectedType == MacroStep.ActionType.PUT_ALL_IN_CONTAINER
+                || selectedType == MacroStep.ActionType.FILL_CONTAINER_UNTIL_FULL) {
             int w = Math.min(112, paramRight - px);
-            this.addDrawableChild(button(closeAfterLabel(w), px, Y_EDIT2, w, b -> toggleCloseAfter(b, w)));
+            this.addDrawableChild(button(closeAfterLabel(w), px, yEdit2, w, b -> toggleCloseAfter(b, w)));
             px += w + GAP;
             addFilterBox(px, paramRight - px, "item id (blank = all)");
         } else if (selectedType == MacroStep.ActionType.HOTBAR_SLOT) {
             int w = Math.min(96, paramRight - px);
-            this.addDrawableChild(button(slotLabel(), px, Y_EDIT2, w, b -> cycleSlot(b)));
+            this.addDrawableChild(button(slotLabel(), px, yEdit2, w, b -> cycleSlot(b)));
         } else if (selectedType == MacroStep.ActionType.RESTOCK_HOTBAR) {
             int w = Math.min(96, paramRight - px);
-            this.addDrawableChild(button(slotLabel(), px, Y_EDIT2, w, b -> cycleSlot(b)));
+            this.addDrawableChild(button(slotLabel(), px, yEdit2, w, b -> cycleSlot(b)));
             px += w + GAP;
             addFilterBox(px, paramRight - px, "item id (blank = auto)");
         } else if (selectedType == MacroStep.ActionType.DROP_ITEM) {
             int w = Math.min(96, paramRight - px);
-            this.addDrawableChild(button(slotLabel(), px, Y_EDIT2, w, b -> cycleSlot(b)));
+            this.addDrawableChild(button(slotLabel(), px, yEdit2, w, b -> cycleSlot(b)));
             px += w + GAP;
             int w2 = Math.min(110, paramRight - px);
-            this.addDrawableChild(button(dropModeLabel(), px, Y_EDIT2, w2, b -> {
+            this.addDrawableChild(button(dropModeLabel(), px, yEdit2, w2, b -> {
                 dropFullStack = !dropFullStack;
                 b.setMessage(Text.literal(dropModeLabel()));
             }));
         } else if (selectedType.usesText()) {
             int w = Math.max(40, paramRight - px);
-            TextFieldWidget box = new TextFieldWidget(this.textRenderer, px, Y_EDIT2, w, BTN_H, Text.literal("Command / chat"));
+            TextFieldWidget box = new TextFieldWidget(this.textRenderer, px, yEdit2, w, BTN_H, Text.literal("Command / chat"));
             box.setMaxLength(MacroStep.MAX_TEXT_LENGTH);
             box.setText(commandText);
             box.setChangedListener(s -> commandText = s);
             this.addDrawableChild(box);
-            hints.add(new Hint(box, clip("/command or chat (blank = Enter key)", w - 8), px + 4, Y_EDIT2 + 5));
+            hints.add(new Hint(box, clip("/command or chat (blank = Enter key)", w - 8), px + 4, yEdit2 + 5));
         }
     }
 
     private void addFilterBox(int x, int w, String hint) {
         int bw = Math.max(40, w);
-        TextFieldWidget box = new TextFieldWidget(this.textRenderer, x, Y_EDIT2, bw, BTN_H, Text.literal("Item filter"));
+        TextFieldWidget box = new TextFieldWidget(this.textRenderer, x, yEdit2, bw, BTN_H, Text.literal("Item filter"));
         box.setMaxLength(64);
         box.setTextPredicate(s -> s.matches("[A-Za-z0-9_.:/\\-]*"));
         box.setText(filterText);
         box.setChangedListener(s -> filterText = s);
         this.addDrawableChild(box);
-        hints.add(new Hint(box, clip(hint, bw - 8), x + 4, Y_EDIT2 + 5));
+        hints.add(new Hint(box, clip(hint, bw - 8), x + 4, yEdit2 + 5));
+    }
+
+    /** Editor row 3: per-step modifiers (jitter, with-previous, sprint, fast move, fill wait, exact yaw / pitch). */
+    private void buildModifierRow() {
+        int x = contentX;
+        int y = yEdit3;
+
+        int jitterW = 88;
+        this.addDrawableChild(button(jitterLabel(jitterW), x, y, jitterW, b -> {
+            cycleJitter();
+            b.setMessage(Text.literal(jitterLabel(jitterW)));
+        }));
+        x += jitterW + GAP;
+
+        if (selectedType.isChannel()) {
+            int prevW = 90;
+            this.addDrawableChild(button(prevLabel(prevW), x, y, prevW, b -> {
+                withPrevious = !withPrevious;
+                b.setMessage(Text.literal(prevLabel(prevW)));
+            }));
+            x += prevW + GAP;
+        }
+        if (selectedType.usesSprint()) {
+            int sprintW = 74;
+            this.addDrawableChild(button(sprintLabel(), x, y, sprintW, b -> {
+                sprint = !sprint;
+                b.setMessage(Text.literal(sprintLabel()));
+            }));
+            x += sprintW + GAP;
+        }
+        if (selectedType.usesFast()) {
+            int fastW = 70;
+            this.addDrawableChild(button(fastLabel(), x, y, fastW, b -> {
+                fastMove = !fastMove;
+                b.setMessage(Text.literal(fastLabel()));
+            }));
+            x += fastW + GAP;
+        }
+        if (selectedType.usesFillTimeout()) {
+            String caption = "Wait (s):";
+            labels.add(new Label(caption, x, y + 5));
+            x += this.textRenderer.getWidth(caption) + 4;
+            TextFieldWidget waitBox = new TextFieldWidget(this.textRenderer, x, y, 44, BTN_H, Text.literal("Fill wait seconds"));
+            waitBox.setMaxLength(8);
+            waitBox.setTextPredicate(s -> s.matches("[0-9]*[.,]?[0-9]*"));
+            waitBox.setText(fillTimeoutText);
+            waitBox.setChangedListener(s -> fillTimeoutText = s);
+            this.addDrawableChild(waitBox);
+        }
+        if (selectedType.usesLook()) {
+            x = addAngleBox("Yaw:", x, y, true);
+            addAngleBox("Pitch:", x, y, false);
+        }
+    }
+
+    /** Numeric yaw / pitch field with a caption; returns the x where the next control may start. */
+    private int addAngleBox(String caption, int x, int y, boolean isYaw) {
+        labels.add(new Label(caption, x, y + 5));
+        int bx = x + this.textRenderer.getWidth(caption) + 4;
+        TextFieldWidget box = new TextFieldWidget(this.textRenderer, bx, y, 54, BTN_H, Text.literal(isYaw ? "Yaw" : "Pitch"));
+        box.setMaxLength(8);
+        box.setTextPredicate(s -> s.matches("-?[0-9]*[.,]?[0-9]*"));
+        box.setText(isYaw ? yawText : pitchText);
+        box.setChangedListener(s -> {
+            if (isYaw) {
+                yawText = s;
+            } else {
+                pitchText = s;
+            }
+        });
+        this.addDrawableChild(box);
+        return bx + 54 + 6;
     }
 
     private void buildStepList(int right) {
         int navY = this.height - 22;
-        rowsPerPage = Math.max(1, (navY - 14 - LIST_TOP) / ROW_H);
+        rowsPerPage = Math.max(1, (navY - 14 - listTop) / ROW_H);
 
         List<MacroStep> steps = engine.getSteps();
         int total = steps.size();
@@ -347,7 +562,7 @@ public class FarmMacroScreen extends Screen {
 
         for (int r = 0; r < rowsPerPage && first + r < total; r++) {
             final int idx = first + r;
-            int ry = LIST_TOP + r * ROW_H;
+            int ry = listTop + r * ROW_H;
             int x = bx;
 
             ButtonWidget up = this.addDrawableChild(button("Up", x, ry, upW, b -> {
@@ -425,8 +640,49 @@ public class FarmMacroScreen extends Screen {
         return engine.isRunning() ? "Stop" : "Start";
     }
 
-    private String loopLabel() {
-        return "Loop: " + (engine.isLoopEnabled() ? "ON" : "OFF");
+    private String loopLabel(int w) {
+        String state = engine.isLoopEnabled() ? "ON" : "OFF";
+        return fit("Loop: " + state, "Loop " + state, w);
+    }
+
+    private String logoutLabel(int w) {
+        String state = engine.getFailSafe().lowHealthDisconnect ? "ON" : "OFF";
+        return fit("Low-HP Logout: " + state, "Logout: " + state, w);
+    }
+
+    private String autoEatLabel(int w) {
+        String state = engine.getAutoEat().enabled ? "ON" : "OFF";
+        return fit("Auto-Eat: " + state, "Eat: " + state, w);
+    }
+
+    private String jitterLabel(int w) {
+        return fit(randomize ? "Jitter: 0-" + jitterMs + "ms" : "Jitter: OFF",
+                randomize ? "+" + jitterMs + "ms" : "Jit: OFF", w);
+    }
+
+    /** OFF -> 50 -> 100 -> 150 -> OFF. The engine caps the jitter at MacroStep.MAX_JITTER_MS (150 ms) regardless. */
+    private void cycleJitter() {
+        if (!randomize) {
+            randomize = true;
+            jitterMs = 50;
+        } else if (jitterMs < MacroStep.MAX_JITTER_MS) {
+            jitterMs = Math.min(MacroStep.MAX_JITTER_MS, jitterMs + 50);
+        } else {
+            randomize = false;
+        }
+    }
+
+    private String prevLabel(int w) {
+        String state = withPrevious ? "ON" : "OFF";
+        return fit("With Prev: " + state, "Prev: " + state, w);
+    }
+
+    private String sprintLabel() {
+        return "Sprint: " + (sprint ? "ON" : "OFF");
+    }
+
+    private String fastLabel() {
+        return "Fast: " + (fastMove ? "ON" : "OFF");
     }
 
     private String failSafeLabel() {
@@ -578,9 +834,10 @@ public class FarmMacroScreen extends Screen {
             setFeedback("No player to read the look direction from.", COLOR_RED);
             return;
         }
-        capturedYaw = player.getYaw();
-        capturedPitch = MathHelper.clamp(player.getPitch(), -90f, 90f);
-        setFeedback(String.format(Locale.ROOT, "Captured yaw %.1f, pitch %.1f", capturedYaw, capturedPitch), COLOR_GREEN);
+        yawText = trimFloat(MathHelper.wrapDegrees(player.getYaw()));
+        pitchText = trimFloat(MathHelper.clamp(player.getPitch(), -90f, 90f));
+        setFeedback("Captured yaw " + yawText + ", pitch " + pitchText, COLOR_GREEN);
+        this.clearAndInit(); // refresh the Yaw / Pitch boxes
     }
 
     /** Loads the step at idx into the editor and switches Add Step -> Update Step. */
@@ -601,8 +858,8 @@ public class FarmMacroScreen extends Screen {
             durationText = BigDecimal.valueOf(ms).movePointLeft(3).stripTrailingZeros().toPlainString();
         }
 
-        capturedYaw = s.targetYaw;
-        capturedPitch = s.targetPitch;
+        yawText = trimFloat(s.targetYaw);
+        pitchText = trimFloat(s.targetPitch);
         closeAfterTransfer = s.closeAfterTransfer;
         slotChoice = s.hotbarSlot;
         putHotbar = s.sourceSlot >= 27;
@@ -610,6 +867,14 @@ public class FarmMacroScreen extends Screen {
         filterText = s.itemFilter == null ? "" : s.itemFilter;
         dropFullStack = s.dropFullStack;
         commandText = s.text == null ? "" : s.text;
+        withPrevious = s.withPrevious;
+        sprint = s.sprint;
+        fastMove = s.fastMove;
+        randomize = s.randomize;
+        jitterMs = s.jitterMs;
+        menuSlotText = String.valueOf(s.menuSlot);
+        rightClickSlot = s.rightClickSlot;
+        fillTimeoutText = BigDecimal.valueOf(s.fillTimeoutMs).movePointLeft(3).stripTrailingZeros().toPlainString();
 
         editingIndex = idx;
         setFeedback("Editing step #" + (idx + 1), COLOR_CYAN);
@@ -659,6 +924,11 @@ public class FarmMacroScreen extends Screen {
         }
 
         String note = step.durationMs < 100L ? " (runs at least " + MacroStep.msToTicks(step.durationMs) + " tick)" : "";
+        int at = editingIndex >= 0 && editingIndex < engine.getSteps().size() ? editingIndex : engine.getSteps().size();
+        MacroStep before = at > 0 ? engine.getSteps().get(at - 1) : null;
+        if (step.withPrevious && (before == null || before.type == null || !before.type.isChannel())) {
+            note += " (no move/click step before it: runs normally)";
+        }
         if (editingIndex >= 0 && editingIndex < engine.getSteps().size()) {
             engine.replaceStep(editingIndex, step);
             setFeedback("Updated #" + (editingIndex + 1) + ": " + step.describe() + note, COLOR_GREEN);
@@ -675,8 +945,18 @@ public class FarmMacroScreen extends Screen {
         MacroStep step = new MacroStep(selectedType, durationMs);
 
         if (selectedType.usesLook()) {
-            step.targetYaw = capturedYaw;
-            step.targetPitch = MathHelper.clamp(capturedPitch, -90f, 90f);
+            float yaw = parseAngle(yawText);
+            float pitch = parseAngle(pitchText);
+            if (Float.isNaN(yaw)) {
+                setFeedback("Yaw must be a number, e.g. -90 or 135.5.", COLOR_RED);
+                return null;
+            }
+            if (Float.isNaN(pitch)) {
+                setFeedback("Pitch must be a number from -90 to 90.", COLOR_RED);
+                return null;
+            }
+            step.targetYaw = MathHelper.wrapDegrees(yaw);
+            step.targetPitch = MathHelper.clamp(pitch, -90f, 90f);
         }
         if (selectedType.usesClose()) {
             step.closeAfterTransfer = closeAfterTransfer;
@@ -718,7 +998,58 @@ public class FarmMacroScreen extends Screen {
             }
             step.text = t;
         }
+        if (selectedType.usesMenuSlot()) {
+            int n;
+            try {
+                n = Integer.parseInt(menuSlotText.trim());
+            } catch (NumberFormatException e) {
+                setFeedback("Enter the menu slot index (0-" + MacroStep.MAX_MENU_SLOT + ").", COLOR_RED);
+                return null;
+            }
+            if (n < 0 || n > MacroStep.MAX_MENU_SLOT) {
+                setFeedback("Menu slot must be 0-" + MacroStep.MAX_MENU_SLOT + " (0 = top-left, row by row).", COLOR_RED);
+                return null;
+            }
+            step.menuSlot = n;
+            step.rightClickSlot = rightClickSlot;
+        }
+        if (selectedType.usesFillTimeout()) {
+            double secs;
+            try {
+                secs = Double.parseDouble(fillTimeoutText.trim().replace(',', '.'));
+            } catch (NumberFormatException e) {
+                setFeedback("Wait must be a number of seconds (0 = do not wait).", COLOR_RED);
+                return null;
+            }
+            if (Double.isNaN(secs) || Double.isInfinite(secs) || secs < 0 || secs * 1000.0 > MacroStep.MAX_DURATION_MS) {
+                setFeedback("Wait must be between 0 seconds and 7 days.", COLOR_RED);
+                return null;
+            }
+            step.fillTimeoutMs = Math.round(secs * 1000.0);
+        }
+        step.fastMove = selectedType.usesFast() && fastMove;
+        step.sprint = selectedType.usesSprint() && sprint;
+        step.withPrevious = selectedType.isChannel() && withPrevious;
+        step.randomize = randomize;
+        step.jitterMs = Math.max(0, Math.min(MacroStep.MAX_JITTER_MS, jitterMs));
         return step;
+    }
+
+    /** @return the angle, or NaN when the text is empty / not a finite number (the caller shows the error). */
+    private static float parseAngle(String raw) {
+        if (raw == null) {
+            return Float.NaN;
+        }
+        String t = raw.trim().replace(',', '.');
+        if (t.isEmpty()) {
+            return Float.NaN;
+        }
+        try {
+            float v = Float.parseFloat(t);
+            return Float.isFinite(v) ? v : Float.NaN;
+        } catch (NumberFormatException e) {
+            return Float.NaN;
+        }
     }
 
     private void setFeedback(String text, int color) {
@@ -761,32 +1092,33 @@ public class FarmMacroScreen extends Screen {
         }
         context.drawTextWithShadow(this.textRenderer, clip("Farm Macro  -  " + status, contentW), contentX, Y_STATUS, statusColor);
 
-        // ---- fail-safe row labels ----
-        context.drawTextWithShadow(this.textRenderer, "Min uses:", fsLabel1X, Y_FAILSAFE + 5, COLOR_GRAY);
-        context.drawTextWithShadow(this.textRenderer, "Min HP:", fsLabel2X, Y_FAILSAFE + 5, COLOR_GRAY);
+        // ---- captions next to text fields (fail-safe / settings / modifier rows) ----
+        for (Label l : labels) {
+            context.drawTextWithShadow(this.textRenderer, l.text(), l.x(), l.y(), COLOR_GRAY);
+        }
 
         // ---- editor label ----
         if (editingIndex >= 0) {
             context.drawTextWithShadow(this.textRenderer,
                     clip("Editing step #" + (editingIndex + 1) + "  (Update Step to save, Cancel to discard)", contentW),
-                    contentX, Y_EDIT_LABEL, COLOR_CYAN);
+                    contentX, yEditLabel, COLOR_CYAN);
         } else {
-            context.drawTextWithShadow(this.textRenderer, "New step  (type / duration / unit)", contentX, Y_EDIT_LABEL, COLOR_GRAY);
+            context.drawTextWithShadow(this.textRenderer, "New step  (type / duration / unit)", contentX, yEditLabel, COLOR_GRAY);
         }
 
         // ---- feedback (priority) or per-type hint ----
         if (!feedback.isEmpty()) {
-            context.drawTextWithShadow(this.textRenderer, clip(feedback, contentW), contentX, Y_INFO, feedbackColor);
+            context.drawTextWithShadow(this.textRenderer, clip(feedback, contentW), contentX, yInfo, feedbackColor);
         } else {
             String hint = hintFor(selectedType);
             if (!hint.isEmpty()) {
-                context.drawTextWithShadow(this.textRenderer, clip(hint, contentW), contentX, Y_INFO, COLOR_GRAY);
+                context.drawTextWithShadow(this.textRenderer, clip(hint, contentW), contentX, yInfo, COLOR_GRAY);
             }
         }
 
         // ---- step list ----
         context.drawTextWithShadow(this.textRenderer, "Steps (" + steps.size() + ")   Presets: " + engine.getPresetNames().size(),
-                contentX, Y_HEADER, COLOR_WHITE);
+                contentX, yHeader, COLOR_WHITE);
 
         int first = page * rowsPerPage;
         int activeIdx = engine.isRunning() ? engine.getCurrentStepIndex() : -1;
@@ -795,7 +1127,7 @@ public class FarmMacroScreen extends Screen {
             int idx = first + r;
             String label = "#" + (idx + 1) + " " + steps.get(idx).describe();
             int color = idx == editingIndex ? COLOR_CYAN : (idx == activeIdx ? COLOR_YELLOW : COLOR_WHITE);
-            context.drawTextWithShadow(this.textRenderer, clip(label, labelW), contentX + 2, LIST_TOP + r * ROW_H + 5, color);
+            context.drawTextWithShadow(this.textRenderer, clip(label, labelW), contentX + 2, listTop + r * ROW_H + 5, color);
         }
 
         int pages = Math.max(1, (steps.size() + rowsPerPage - 1) / rowsPerPage);
@@ -806,8 +1138,15 @@ public class FarmMacroScreen extends Screen {
 
     private String hintFor(MacroStep.ActionType type) {
         return switch (type) {
-            case LOOK_AT -> String.format(Locale.ROOT, "Look target: yaw %.1f, pitch %.1f  (Capture Look to update)", capturedYaw, capturedPitch);
-            case CHEST_QUICK_MOVE_ALL -> "Duration = max wait for a container to open. 1 slot per 3 ticks.";
+            case LOOK_AT -> "Type exact Yaw / Pitch below (pitch -90..90), or press Capture Look.";
+            case CHEST_QUICK_MOVE_ALL -> "Duration = max wait for a container. 1 slot per 3 ticks (Fast = 4 per tick).";
+            case FILL_CONTAINER_UNTIL_FULL -> "Keeps moving items in for Wait (s) or until full, whichever is first. Duration = max wait to open.";
+            case CLICK_MENU_SLOT -> "Clicks one menu slot (0 = top-left, row by row) after a short natural pause. Close After OFF keeps the menu open.";
+            case WALK_FORWARD -> "Hold W. Sprint is optional. With Prev runs it together with the previous move/click step.";
+            case JUMP_ONCE -> "Jumps once at the start (one key press). Duration = how long the step lasts. With Prev groups it.";
+            case HOLD_JUMP -> "Holds the jump key. With Prev runs it together with the previous move/click step.";
+            case WALK_BACKWARD, STRAFE_LEFT, STRAFE_RIGHT, HOLD_LEFT_CLICK, HOLD_RIGHT_CLICK ->
+                    "With Prev runs it together with the previous move/click step.";
             case TAKE_FROM_CONTAINER -> "Takes matching items (blank = all). Duration = max wait for the container.";
             case RESTOCK_HOTBAR -> "Tops up the slot from your inventory. Blank filter = the item already in that slot.";
             case HOTBAR_SLOT -> "Selects hotbar slot 1-9 directly (independent of your hotbar keybinds).";

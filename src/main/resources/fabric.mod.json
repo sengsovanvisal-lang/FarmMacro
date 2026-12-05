@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "id": "farmmacro",
-  "version": "${version}",
-  "name": "Farm Macro",
+   "version": "${version}"
+  , "name": "Farm Macro",
   "description": "Client-side, step-by-step AFK farm macro with an in-game editor, smooth camera control and chest transfers.",
   "authors": [],
   "license": "MIT",
