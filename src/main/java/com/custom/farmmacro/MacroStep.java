@@ -21,6 +21,7 @@ public class MacroStep {
         STRAFE_RIGHT("Strafe Right"),
         HOLD_JUMP("Hold Jump"), // v2.2: holds the jump key; can run "With Prev" like walk / strafe / hold-click
         JUMP_ONCE("Jump Once"), // v2.2: ONE jump (single key pulse at the start of the step); can run "With Prev"
+        SNEAK("Sneak (Shift)"), // v2.3: holds the sneak key for the duration; can run "With Prev"
         LOOK_AT("Look At"),
         RIGHT_CLICK_WORLD("Right Click"),
         LEFT_CLICK_WORLD("Left Click"),
@@ -109,7 +110,7 @@ public class MacroStep {
         /** Movement / held-click steps: the ONLY steps that may run together ("With Previous"). */
         public boolean isChannel() {
             return this == WALK_FORWARD || this == WALK_BACKWARD || this == STRAFE_LEFT || this == STRAFE_RIGHT
-                    || this == HOLD_JUMP || this == JUMP_ONCE || this == HOLD_LEFT_CLICK || this == HOLD_RIGHT_CLICK;
+                    || this == HOLD_JUMP || this == JUMP_ONCE || this == SNEAK || this == HOLD_LEFT_CLICK || this == HOLD_RIGHT_CLICK;
         }
 
         /** Sprint toggle (sprint only matters while walking forward). */

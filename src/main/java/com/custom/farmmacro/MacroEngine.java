@@ -118,6 +118,17 @@ public final class MacroEngine {
     private static final int EAT_USE_RETRY_TICKS = 3;
     /** After a bite ends, wait this long for the server's hunger update before starting the next bite. */
     private static final int EAT_BITE_SETTLE_TICKS = 4;
+    /** v2.3: after force-closing a screen, wait this long so the server registers the close before the hotbar is touched. */
+    private static final int EAT_CLOSE_SETTLE_TICKS = 3;
+    /** v2.3: how often a screen that keeps coming back is closed again before auto-eat gives up. */
+    private static final int EAT_CLOSE_MAX_ATTEMPTS = 5;
+    /**
+     * v2.3: auto-eat will not close a container (or start eating next to a step that opens one) while a container step
+     * is due within this much macro time, so right-click -> deposit / take / menu-click sequences are never broken.
+     */
+    private static final long EAT_HOLDOFF_HORIZON_NANOS = 15_000_000_000L;
+    /** Safety net: the hold-off never delays eating by more than this; after that hunger wins. */
+    private static final long EAT_HOLDOFF_MAX_NANOS = 20_000_000_000L;
 
     // ---- v2.2: low-health logout guard ----
     /** No logout for this long after a teleport-sized jump or a dimension / world change. */
@@ -150,7 +161,10 @@ public final class MacroEngine {
     /** Auto-stop conditions. A threshold of 0 disables that individual check. */
     public static final class FailSafeSettings {
         public boolean enabled = true;
-        /** Stop when the held damageable tool has fewer than this many uses left. */
+        /**
+         * Stop when the tool's remaining uses are at or below this. By default this is only checked right before /
+         * while a step attacks, mines or uses an item (see stopOnLowHeldTool). 0 disables the check.
+         */
         public int minDurability = 15;
         /** Stop when health (in half hearts) falls below this. */
         public float minHealth = 6.0f;
@@ -161,6 +175,11 @@ public final class MacroEngine {
         /** v2.2: disconnect from the server when health falls to this many hearts or fewer (after real damage). */
         public boolean lowHealthDisconnect = false;
         public float disconnectHearts = 2.0f;
+        /**
+         * v2.3: false (default) = a low tool only stops the macro when a step is about to use it (attack, mine, item use).
+         * true = merely HOLDING a low tool stops the macro, whatever step is running.
+         */
+        public boolean stopOnLowHeldTool = false;
 
         public void sanitize() {
             minDurability = Math.max(0, Math.min(minDurability, 100_000));
@@ -178,6 +197,7 @@ public final class MacroEngine {
             maxMovePerTick = o.maxMovePerTick;
             lowHealthDisconnect = o.lowHealthDisconnect;
             disconnectHearts = o.disconnectHearts;
+            stopOnLowHeldTool = o.stopOnLowHeldTool;
             sanitize();
         }
     }
@@ -240,6 +260,7 @@ public final class MacroEngine {
     private final List<Channel> channels = new ArrayList<>();
     private int heldMask = 0;
     private boolean sprintHeldByMacro = false;
+    private boolean sneakHeldByMacro = false;
 
     // completion-driven steps (containers, restock, menu click) + per-step jitter
     private boolean stepFinished;
@@ -258,7 +279,7 @@ public final class MacroEngine {
     private int menuTicks;
 
     // auto-eat
-    private int eatPhase;            // 0 = idle, 1 = eating
+    private int eatPhase;            // 0 = idle, 1 = eating, 2 = closing a screen first (v2.3)
     private long eatStartNanos;
     private int eatPrevSlot = -1;
     private int eatUseStarts;
@@ -268,6 +289,10 @@ public final class MacroEngine {
     private int eatLastFood;
     private int eatLastCount;
     private boolean eatWasUsing;
+    private int eatCloseTicks;
+    private int eatCloseAttempts;
+    private boolean eatHoldOffSet;
+    private long eatHoldOffStart;
     private boolean eatCooldownSet;
     private long eatCooldownStart;
 
@@ -517,7 +542,7 @@ public final class MacroEngine {
         if (!running || current == null) {
             return 0L;
         }
-        long ref = eatPhase == 1 ? eatStartNanos : System.nanoTime();
+        long ref = eatPhase != 0 ? eatStartNanos : System.nanoTime();
         if (current.type == MacroStep.ActionType.FILL_CONTAINER_UNTIL_FULL && fillReady) {
             long waitedMs = (ref - fillReadyNanos) / 1_000_000L;
             return Math.max(0L, current.fillTimeoutMs - waitedMs);
@@ -556,6 +581,9 @@ public final class MacroEngine {
             resetAutoEat();
             armGuard();
             beginStep(client, 0, System.nanoTime());
+            if (!running) {
+                return true; // the tool gate stopped it before the first step (it already said why)
+            }
             client.player.sendMessage(Text.literal("[Farm Macro] Started"), true);
             return true;
         } catch (Exception e) {
@@ -621,6 +649,7 @@ public final class MacroEngine {
         heldMask = 0;
         if (client == null || client.options == null) {
             sprintHeldByMacro = false;
+            sneakHeldByMacro = false;
             return;
         }
         GameOptions o = client.options;
@@ -635,6 +664,11 @@ public final class MacroEngine {
             setStickyKey(o.sprintKey, false);
         }
         sprintHeldByMacro = false;
+        if (sneakHeldByMacro) {
+            // sneakKey.setPressed(false) first; with "Toggle Sneak" a press flips it off (see setStickyKey)
+            setStickyKey(o.sneakKey, false);
+        }
+        sneakHeldByMacro = false;
     }
 
     /**
@@ -904,6 +938,7 @@ public final class MacroEngine {
         eatPhase = 0;
         eatPrevSlot = -1;
         eatCooldownSet = false;
+        eatHoldOffSet = false;
     }
 
     private void startEatCooldown(long now) {
@@ -918,14 +953,15 @@ public final class MacroEngine {
             return false;
         }
         return switch (s.type) {
-            case WALK_FORWARD, WALK_BACKWARD, STRAFE_LEFT, STRAFE_RIGHT, HOLD_JUMP, JUMP_ONCE, HOLD_LEFT_CLICK, HOLD_RIGHT_CLICK,
+            case WALK_FORWARD, WALK_BACKWARD, STRAFE_LEFT, STRAFE_RIGHT, HOLD_JUMP, JUMP_ONCE, SNEAK, HOLD_LEFT_CLICK, HOLD_RIGHT_CLICK,
                  WAIT, LOOK_AT, PRESS_ENTER, RIGHT_CLICK_WORLD, LEFT_CLICK_WORLD, HOTBAR_SLOT -> true;
             default -> false;
         };
     }
 
     /**
-     * Menu-safe auto-eat. While any screen is open nothing happens (it never closes or touches a menu).
+     * Auto-eat. If a screen or container is open when it triggers, that screen is closed first (container close
+     * packet + client screen) and the hotbar is only touched a few ticks later, so the server has registered the close.
      * Triggers when the food level is at or below the set point. Then: release all held keys, switch to the food
      * slot, start using the item directly (so a chest or crafting table under the crosshair is never right-clicked),
      * and keep eating bite after bite until the food level is full (20) or no more food can be eaten. Only then
@@ -941,35 +977,58 @@ public final class MacroEngine {
         int threshold = Math.max(1, Math.min(19, ae.hungerThreshold));
 
         if (eatPhase == 0) {
-            if (!ae.enabled || client.currentScreen != null || client.interactionManager == null) {
-                return false; // menus always win
+            if (!ae.enabled || client.interactionManager == null) {
+                return false;
             }
             if (eatCooldownSet && now - eatCooldownStart < EAT_RETRY_COOLDOWN_NANOS) {
                 return false;
             }
-            int food = player.getHungerManager().getFoodLevel();
-            if (food > threshold || food >= 20 || !isEatSafePoint()) {
+            if (!eatConditionsMet(player, now, ae, threshold)) {
+                eatHoldOffSet = false;
                 return false;
             }
-            int slot = Math.max(1, Math.min(9, ae.foodSlot)) - 1;
-            ItemStack foodStack = player.getInventory().getStack(slot);
-            if (foodStack.isEmpty() || !foodStack.contains(DataComponentTypes.FOOD)) {
-                startEatCooldown(now);
-                player.sendMessage(Text.literal("[Farm Macro] Auto-eat: hotbar slot " + (slot + 1) + " holds no food"), true);
-                return false;
+            if (holdOffForContainerWork(client, player, now)) {
+                return false; // a container step is about to use the open (or opening) container: let it finish first
             }
-            eatPhase = 1;
+            eatHoldOffSet = false;
             eatStartNanos = now;
-            eatPrevSlot = player.getInventory().getSelectedSlot();
-            eatUseStarts = 0;
-            eatTicks = 0;
-            eatNextUseTick = 0;
-            eatProgressNanos = now;
-            eatLastFood = food;
-            eatLastCount = foodStack.getCount();
-            eatWasUsing = false;
-            releaseAllKeys(client);
-            player.getInventory().setSelectedSlot(slot); // the server learns the slot before the use packet (next tick)
+            if (client.currentScreen != null) {
+                // v2.3: a screen / container is open: close it first, then wait a few ticks before touching the hotbar
+                eatPhase = 2;
+                eatPrevSlot = -1;
+                eatCloseTicks = 0;
+                eatCloseAttempts = 0;
+                releaseAllKeys(client);
+                closeBlockingScreens(client, player);
+                return true;
+            }
+            beginMeal(client, player, now, ae);
+            return true;
+        }
+
+        if (eatPhase == 2) {
+            // ---- waiting for the screen to be gone and the close packet to go out ----
+            if (client.currentScreen != null) {
+                if (++eatCloseAttempts > EAT_CLOSE_MAX_ATTEMPTS) {
+                    eatPhase = 0;
+                    shiftTimers(now - eatStartNanos);
+                    startEatCooldown(now);
+                    player.sendMessage(Text.literal("[Farm Macro] Auto-eat: could not close the open screen; retrying in 30 s"), true);
+                    return false;
+                }
+                closeBlockingScreens(client, player);
+                eatCloseTicks = 0;
+                return true;
+            }
+            if (++eatCloseTicks < EAT_CLOSE_SETTLE_TICKS) {
+                return true;
+            }
+            if (!eatConditionsMet(player, now, ae, threshold)) {
+                eatPhase = 0;
+                shiftTimers(now - eatStartNanos);
+                return false;
+            }
+            beginMeal(client, player, now, ae);
             return true;
         }
 
@@ -981,6 +1040,19 @@ public final class MacroEngine {
         boolean full = food >= MAX_FOOD_LEVEL;
         boolean menuOpened = client.currentScreen != null;
         boolean noFood = held.isEmpty() || !held.contains(DataComponentTypes.FOOD);
+
+        if (menuOpened && !full && !noFood) {
+            // v2.3: a screen opened in the middle of the meal: close it, then give the server a moment before the next bite
+            if (++eatCloseAttempts > EAT_CLOSE_MAX_ATTEMPTS) {
+                finishEat(client, player, now, true, food);
+                return true;
+            }
+            closeBlockingScreens(client, player);
+            client.options.useKey.setPressed(false);
+            eatNextUseTick = eatTicks + EAT_CLOSE_SETTLE_TICKS;
+            eatProgressNanos = now;
+            return true;
+        }
 
         // Progress = a bite started, a food item was consumed, or hunger went up.
         if (food > eatLastFood || held.getCount() < eatLastCount || (using && !eatWasUsing)) {
@@ -1010,6 +1082,131 @@ public final class MacroEngine {
     }
 
     /**
+     * True while eating should wait for the macro's own container work: a container step (take / put / fill / menu
+     * click) is due soon AND a container is open or may be opening right now (the current step right-clicks or sends a
+     * command). Once that step has finished, the normal path applies: any screen still open is closed and the meal
+     * starts. Bounded by EAT_HOLDOFF_MAX_NANOS so a very tight loop can never starve the player.
+     */
+    private boolean holdOffForContainerWork(MinecraftClient client, ClientPlayerEntity player, long now) {
+        if (!(containerUiPossible(client, player) && containerStepSoon())) {
+            eatHoldOffSet = false;
+            return false;
+        }
+        if (!eatHoldOffSet) {
+            eatHoldOffSet = true;
+            eatHoldOffStart = now;
+        }
+        return now - eatHoldOffStart < EAT_HOLDOFF_MAX_NANOS;
+    }
+
+    /** A storage container / menu is open now, or the current step may open one (right-click, hold use, command). */
+    private boolean containerUiPossible(MinecraftClient client, ClientPlayerEntity player) {
+        if (isOpenContainer(client, player.currentScreenHandler)) {
+            return true;
+        }
+        MacroStep c = current;
+        if (c == null || c.type == null) {
+            return false;
+        }
+        return switch (c.type) {
+            case RIGHT_CLICK_WORLD, HOLD_RIGHT_CLICK, PRESS_ENTER -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Looks ahead from the end of the current step (group), through plain steps such as WAIT, for a container step
+     * that starts within EAT_HOLDOFF_HORIZON_NANOS. A step that closes or replaces the screen on its own
+     * (CLOSE_SCREEN, OPEN_INVENTORY) ends the search. Wraps around when Loop is on.
+     */
+    private boolean containerStepSoon() {
+        MacroStep cur = current;
+        int idx = indexOfIdentity(cur);
+        if (cur == null || idx < 0) {
+            return false;
+        }
+        long now = System.nanoTime();
+        long accNanos = 0L;
+        for (Channel ch : channels) {
+            accNanos = Math.max(accNanos, ch.endNanos - now);
+        }
+        int next = idx + 1;
+        for (int checked = 0; checked <= steps.size(); checked++) {
+            while (next < steps.size() && isInGroup(steps.get(next))) {
+                next++; // steps that run together with the current one
+            }
+            if (next >= steps.size()) {
+                if (!loopEnabled) {
+                    return false;
+                }
+                next = 0;
+                continue;
+            }
+            if (accNanos > EAT_HOLDOFF_HORIZON_NANOS) {
+                return false;
+            }
+            MacroStep s = steps.get(next);
+            if (s.type == null) {
+                return false;
+            }
+            if (s.type.usesClose()) {
+                return true; // CHEST / TAKE / PUT_ONE / PUT_ALL / FILL / CLICK_MENU_SLOT need the open container
+            }
+            if (s.type == MacroStep.ActionType.CLOSE_SCREEN || s.type == MacroStep.ActionType.OPEN_INVENTORY) {
+                return false;
+            }
+            accNanos += s.durationMs * 1_000_000L;
+            next++;
+        }
+        return false;
+    }
+
+    /** Hungry, at a safe point, and the food slot really holds food? Otherwise (no food) posts a message + cooldown. */
+    private boolean eatConditionsMet(ClientPlayerEntity player, long now, AutoEatSettings ae, int threshold) {
+        int food = player.getHungerManager().getFoodLevel();
+        if (food > threshold || food >= MAX_FOOD_LEVEL || !isEatSafePoint()) {
+            return false;
+        }
+        int slot = Math.max(1, Math.min(9, ae.foodSlot)) - 1;
+        ItemStack foodStack = player.getInventory().getStack(slot);
+        if (foodStack.isEmpty() || !foodStack.contains(DataComponentTypes.FOOD)) {
+            startEatCooldown(now);
+            player.sendMessage(Text.literal("[Farm Macro] Auto-eat: hotbar slot " + (slot + 1) + " holds no food"), true);
+            return false;
+        }
+        return true;
+    }
+
+    /** Starts a meal: remember the hotbar slot, release all keys, switch to the food slot. (eatStartNanos is set by the caller.) */
+    private void beginMeal(MinecraftClient client, ClientPlayerEntity player, long now, AutoEatSettings ae) {
+        int slot = Math.max(1, Math.min(9, ae.foodSlot)) - 1;
+        ItemStack foodStack = player.getInventory().getStack(slot);
+        eatPhase = 1;
+        eatPrevSlot = player.getInventory().getSelectedSlot();
+        eatUseStarts = 0;
+        eatTicks = 0;
+        eatNextUseTick = 0;
+        eatProgressNanos = now;
+        eatLastFood = player.getHungerManager().getFoodLevel();
+        eatLastCount = foodStack.getCount();
+        eatWasUsing = false;
+        eatCloseAttempts = 0;
+        releaseAllKeys(client);
+        player.getInventory().setSelectedSlot(slot); // the server learns the slot before the use packet (next tick)
+    }
+
+    /** Closes the open container (so the server gets the close packet) and whatever client screen is showing. */
+    private static void closeBlockingScreens(MinecraftClient client, ClientPlayerEntity player) {
+        if (player != null && player.currentScreenHandler != null
+                && (client.currentScreen instanceof HandledScreen<?> || player.currentScreenHandler != player.playerScreenHandler)) {
+            player.closeHandledScreen();
+        }
+        if (client.currentScreen != null) {
+            client.setScreen(null);
+        }
+    }
+
+    /**
      * Ends the meal: release the use key, restore the hotbar slot, shift the step timers.
      *
      * @param gaveUp true when it stopped before being full for a reason other than a menu opening
@@ -1026,7 +1223,7 @@ public final class MacroEngine {
         if (gaveUp) {
             startEatCooldown(now);
             player.sendMessage(Text.literal("[Farm Macro] Auto-eat stopped at " + food + "/" + MAX_FOOD_LEVEL
-                    + " (no food left or no progress); retrying in 30 s"), true);
+                    + " (no food left, blocked or no progress); retrying in 30 s"), true);
         }
     }
 
@@ -1075,6 +1272,49 @@ public final class MacroEngine {
         }
     }
 
+    // ---- v2.3: tool durability helpers ----
+
+    private static int toolUsesLeft(ItemStack held) {
+        return held.getMaxDamage() - held.getDamage();
+    }
+
+    /** A damageable item whose remaining uses are at or below minUses. Items that cannot take damage are never low. */
+    private static boolean isToolLow(ItemStack held, int minUses) {
+        return minUses > 0 && !held.isEmpty() && held.isDamageable() && toolUsesLeft(held) <= minUses;
+    }
+
+    /** Steps that spend durability of the held item: attacking / mining and using items. */
+    private static boolean consumesToolDurability(MacroStep step) {
+        if (step == null || step.type == null) {
+            return false;
+        }
+        return switch (step.type) {
+            case LEFT_CLICK_WORLD, RIGHT_CLICK_WORLD, HOLD_LEFT_CLICK, HOLD_RIGHT_CLICK -> true;
+            default -> false;
+        };
+    }
+
+    /** The step (group) that is about to start contains a step that spends tool durability. */
+    private boolean groupConsumesTool() {
+        for (Channel ch : channels) {
+            if (consumesToolDurability(ch.step)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** A step that spends tool durability is running right now (its key is still held). */
+    private boolean activeToolUse(long now) {
+        for (Channel ch : channels) {
+            boolean over = ch.done || (stepTicks >= 1 && now >= ch.endNanos);
+            if (!over && consumesToolDurability(ch.step)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** @return true if a fail-safe fired and the macro has been stopped. */
     private boolean checkFailSafes(MinecraftClient client, ClientPlayerEntity player) {
         FailSafeSettings fs = failSafe;
@@ -1109,12 +1349,10 @@ public final class MacroEngine {
 
             if (fs.minDurability > 0) {
                 ItemStack held = player.getMainHandStack();
-                if (!held.isEmpty() && held.isDamageable()) { // items that cannot take damage are ignored
-                    int remaining = held.getMaxDamage() - held.getDamage();
-                    if (remaining < fs.minDurability) {
-                        failSafeStop(client, "tool durability low (" + remaining + " uses left)");
-                        return true;
-                    }
+                // v2.3: only while a step is using the tool (attack / mine / item use), unless Held Guard is on
+                if (isToolLow(held, fs.minDurability) && (fs.stopOnLowHeldTool || activeToolUse(System.nanoTime()))) {
+                    failSafeStop(client, "tool durability low (" + toolUsesLeft(held) + " uses left)");
+                    return true;
                 }
             }
         }
@@ -1204,6 +1442,17 @@ public final class MacroEngine {
             return;
         }
 
+        // v2.3 active-use gate: never start attacking / mining / using a (nearly) broken tool.
+        // Runs before any key is pressed and before a single click is registered.
+        FailSafeSettings gate = failSafe;
+        if (gate.enabled && gate.minDurability > 0 && groupConsumesTool()) {
+            ItemStack held = player.getMainHandStack();
+            if (isToolLow(held, gate.minDurability)) {
+                failSafeStop(client, "tool durability low (" + toolUsesLeft(held) + " uses left)");
+                return;
+            }
+        }
+
         // Apply held keys right away so the very next game tick already sees them.
         applyHeldKeys(client, System.nanoTime());
 
@@ -1270,6 +1519,7 @@ public final class MacroEngine {
     private void applyHeldKeys(MinecraftClient client, long now) {
         int want = 0;
         boolean wantSprint = false;
+        boolean wantSneak = false;
         for (Channel ch : channels) {
             if (ch.step.type == null) {
                 continue;
@@ -1296,6 +1546,7 @@ public final class MacroEngine {
                 case HOLD_LEFT_CLICK -> want |= KEY_ATTACK;
                 case HOLD_RIGHT_CLICK -> want |= KEY_USE;
                 case HOLD_JUMP -> want |= KEY_JUMP;
+                case SNEAK -> wantSneak = true;
                 case JUMP_ONCE -> {
                     if (!ch.pulseSpent) {
                         want |= KEY_JUMP; // pressed by beginStep, released on the first tick after it
@@ -1321,6 +1572,14 @@ public final class MacroEngine {
         } else if (sprintHeldByMacro) {
             setStickyKey(o.sprintKey, false);
             sprintHeldByMacro = false;
+        }
+
+        if (wantSneak) {
+            setStickyKey(o.sneakKey, true);
+            sneakHeldByMacro = true;
+        } else if (sneakHeldByMacro) {
+            setStickyKey(o.sneakKey, false); // released the moment the step (or its group) ends
+            sneakHeldByMacro = false;
         }
     }
 

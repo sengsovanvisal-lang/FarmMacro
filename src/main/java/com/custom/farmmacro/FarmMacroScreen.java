@@ -256,8 +256,8 @@ public class FarmMacroScreen extends Screen {
         int y = Y_SETTINGS;
         int tabW = 66;
 
-        this.addDrawableChild(button(settingsTab == 0 ? "Logout >" : "Auto-Eat >", x, y, tabW, b -> {
-            settingsTab = (settingsTab + 1) % 2;
+        this.addDrawableChild(button(settingsTab == 0 ? "Logout >" : settingsTab == 1 ? "Auto-Eat >" : "Tool >", x, y, tabW, b -> {
+            settingsTab = (settingsTab + 1) % 3;
             this.clearAndInit();
         }));
         x += tabW + GAP;
@@ -290,7 +290,7 @@ public class FarmMacroScreen extends Screen {
                 }
             });
             this.addDrawableChild(heartsBox);
-        } else {
+        } else if (settingsTab == 1) {
             MacroEngine.AutoEatSettings ae = engine.getAutoEat();
             int toggleW = 84;
             this.addDrawableChild(button(autoEatLabel(toggleW), x, y, toggleW, b -> {
@@ -298,7 +298,7 @@ public class FarmMacroScreen extends Screen {
                 a.enabled = !a.enabled;
                 b.setMessage(Text.literal(autoEatLabel(toggleW)));
                 setFeedback(a.enabled
-                        ? "Auto-eat ON: eats the food in hotbar slot " + a.foodSlot + " at hunger <= " + a.hungerThreshold + ". Waits while any menu is open."
+                        ? "Auto-eat ON: eats the food in hotbar slot " + a.foodSlot + " at hunger <= " + a.hungerThreshold + ". Closes any open menu first."
                         : "Auto-eat OFF.", COLOR_CYAN);
             }));
             x += toggleW + GAP;
@@ -328,6 +328,16 @@ public class FarmMacroScreen extends Screen {
                 }
             });
             this.addDrawableChild(hungerBox);
+        } else {
+            int guardW = 124;
+            this.addDrawableChild(button(heldGuardLabel(guardW), x, y, guardW, b -> {
+                MacroEngine.FailSafeSettings f = engine.getFailSafe();
+                f.stopOnLowHeldTool = !f.stopOnLowHeldTool;
+                b.setMessage(Text.literal(heldGuardLabel(guardW)));
+                setFeedback(f.stopOnLowHeldTool
+                        ? "Held Guard ON: holding a tool at or below Min uses stops the macro, even when idle."
+                        : "Held Guard OFF: a low tool only stops the macro when a step is about to attack, mine or use it.", COLOR_CYAN);
+            }));
         }
     }
 
@@ -653,6 +663,11 @@ public class FarmMacroScreen extends Screen {
     private String autoEatLabel(int w) {
         String state = engine.getAutoEat().enabled ? "ON" : "OFF";
         return fit("Auto-Eat: " + state, "Eat: " + state, w);
+    }
+
+    private String heldGuardLabel(int w) {
+        String state = engine.getFailSafe().stopOnLowHeldTool ? "ON" : "OFF";
+        return fit("Held Guard: " + state, "Guard: " + state, w);
     }
 
     private String jitterLabel(int w) {
@@ -1143,6 +1158,7 @@ public class FarmMacroScreen extends Screen {
             case FILL_CONTAINER_UNTIL_FULL -> "Keeps moving items in for Wait (s) or until full, whichever is first. Duration = max wait to open.";
             case CLICK_MENU_SLOT -> "Clicks one menu slot (0 = top-left, row by row) after a short natural pause. Close After OFF keeps the menu open.";
             case WALK_FORWARD -> "Hold W. Sprint is optional. With Prev runs it together with the previous move/click step.";
+            case SNEAK -> "Holds Shift (sneak) for the duration. With Prev runs it together with the previous move/click step.";
             case JUMP_ONCE -> "Jumps once at the start (one key press). Duration = how long the step lasts. With Prev groups it.";
             case HOLD_JUMP -> "Holds the jump key. With Prev runs it together with the previous move/click step.";
             case WALK_BACKWARD, STRAFE_LEFT, STRAFE_RIGHT, HOLD_LEFT_CLICK, HOLD_RIGHT_CLICK ->
