@@ -2,13 +2,13 @@
 
 **Lightweight, client-side, step-by-step farming and container automation for Minecraft 1.21.11 (Fabric).**
 
-Build a macro as a list of steps in an in-game editor: walk, turn, click, jump, switch hotbar slots, run commands like `/sell`, and move items in and out of chests. Press a key and it runs, optionally in a loop, with fail-safes that stop it when your tool is nearly broken or your health is low. Optional auto-eat and low-health logout are built in.
+Build a macro as a list of steps in an in-game editor: walk, turn, jump, sneak, click, switch hotbar slots, run commands like `/sell`, and move items in and out of chests. Press a key and it runs, optionally in a loop, with fail-safes that stop it when your tool is nearly broken or your health is low. Optional auto-eat and low-health logout are built in.
 
 Everything runs on your client. Nothing is installed on the server.
 
 | | |
 |---|---|
-| **Version** | 2.2.0 |
+| **Version** | 2.3.0 |
 | **Minecraft** | 1.21.11 |
 | **Loader** | Fabric Loader (0.17.0 or newer) |
 | **Requires** | Fabric API, Java 21 |
@@ -31,9 +31,10 @@ Other Minecraft versions and other loaders are not supported.
 - **Movement and world interaction**
   - `WAIT`, `WALK_FORWARD` (optional sprint), `WALK_BACKWARD`, `STRAFE_LEFT`, `STRAFE_RIGHT`
   - `HOLD_JUMP` (hold the jump key) and `JUMP_ONCE` (one jump)
+  - `SNEAK` (hold Shift for the duration)
   - `LOOK_AT` with typed yaw and pitch (or one click on `Capture Look` to record where you are facing)
   - `RIGHT_CLICK_WORLD`, `LEFT_CLICK_WORLD`, `HOLD_LEFT_CLICK`, `HOLD_RIGHT_CLICK`
-  - **`With Prev`**: walk, strafe, jump and hold-click steps can run at the same time.
+  - **`With Prev`**: walk, strafe, jump, sneak and hold-click steps can run at the same time.
 - **Inventory, hotbar and commands**
   - `OPEN_INVENTORY`, `CLOSE_SCREEN`
   - `HOTBAR_SLOT` (select slot 1-9 directly)
@@ -51,12 +52,24 @@ Other Minecraft versions and other loaders are not supported.
 - **Per-step timing randomization**
   - Optional random extra delay of at most 150 ms on any step.
 - **Built-in fail-safes**
-  - `Min uses`: stops when your held tool has fewer uses left than the value.
+  - `Min uses`: stops when a tool you are using has this many uses left or fewer. By default this is only checked right before a step attacks, mines or uses an item; turn on `Held Guard` to also stop whenever you merely hold a low tool.
   - `Min HP`: stops when your health drops below the value.
   - Also stops on a sudden health drop, a teleport-sized position jump, or a dimension change.
   - Optional **low-health logout**: disconnects from the server when your health falls to a heart threshold you set.
 - **Always-safe key handling**
-  - Every key the macro presses (movement, jump, sprint, attack, use) is released when it stops, changes steps, hits an error, a fail-safe fires, auto-eat takes over, or you disconnect.
+  - Every key the macro presses (movement, jump, sneak, sprint, attack, use) is released when it stops, changes steps, hits an error, a fail-safe fires, auto-eat takes over, or you disconnect.
+
+---
+
+## What's New in v2.3.0
+
+- **`SNEAK` step.** Holds Shift for the step's duration. It works with `With Prev`, `Jitter` and the other timing options, the same as the other movement steps.
+- **Tool protection is now an active-use gate.** A low tool stops the macro only right before a step that attacks, mines or uses an item, and is checked again every tick while that step runs, instead of stopping the macro for merely holding a low tool during any step.
+- **`Held Guard` toggle** (new `Tool` tab in `Settings`). When ON, holding a tool at or below `Min uses` stops the macro even during idle or non-tool steps, matching the old v2.2.0 behavior. Default OFF.
+- **`Min uses` now stops at or below the value**, not only strictly below it.
+- **Auto-eat closes open screens before eating**, instead of only waiting for them to close on their own. It retries up to 5 times, then waits 30 seconds before trying again.
+- **Auto-eat waits for the macro's own container steps.** If a container step (take, put, fill, menu click) is due soon, or the current step may be opening a container (right-click, hold use, a command), eating waits for that step to finish first, for at most 20 seconds, instead of closing a container the macro just opened.
+- **Upgrading:** `v2.2.0` configs and presets load unchanged. `stopOnLowHeldTool` defaults to OFF, so a held low tool no longer stops the macro on its own until you turn `Held Guard` on.
 
 ---
 
@@ -81,17 +94,17 @@ Other Minecraft versions and other loaders are not supported.
 - **Accurate timing.** Durations are measured with the system clock, not by counting ticks, so a 45-minute `WAIT` stays accurate even when the server lags. Any carried-over timer error is capped, so long loops don't drift.
 - **Never skipped.** Every step runs for **at least one full client tick**, so a `0.05 sec` step still gets processed by the game. Decimal durations are fine.
 - **Your keybinds, not hardcoded keys.**
-  - Movement, jump, sprint, attack and use go through your own key mappings, including mouse buttons.
+  - Movement, jump, sneak, sprint, attack and use go through your own key mappings, including mouse buttons.
   - Clicks fire through your bound key, so custom layouts keep working.
   - Hotbar selection is set directly, so non-number hotbar keys don't matter.
   - Held keys are re-applied every tick.
-  - If you use "Toggle Sprint" in the game's controls, the macro handles it correctly and turns sprint back off when it is done.
+  - If you use "Toggle Sprint" or "Toggle Sneak" in the game's controls, the macro handles them correctly and turns the key back off when it is done.
 - **`With Prev` groups.**
-  - Turn on `With Prev` for a walk, strafe, `HOLD_JUMP`, `JUMP_ONCE` or hold-click step and it starts together with the step before it. Several `With Prev` steps in a row join the same group.
+  - Turn on `With Prev` for a walk, strafe, `HOLD_JUMP`, `JUMP_ONCE`, `SNEAK` or hold-click step and it starts together with the step before it. Several `With Prev` steps in a row join the same group.
   - Each step in the group keeps its own duration and releases its own key when that duration ends. The group is finished when every step in it is finished, and then the macro moves on.
   - The status line shows the first step of the group and the time left until the whole group is done.
-  - If the step before is not a walk, strafe, jump or hold-click step, `With Prev` has nothing to join. The step then runs normally after it, and the editor tells you so.
-  - Only walk, strafe, jump and hold-click steps can be grouped. `PRESS_ENTER`, inventory, hotbar, drop, restock, look and container steps always run on their own.
+  - If the step before is not a walk, strafe, jump, sneak or hold-click step, `With Prev` has nothing to join. The step then runs normally after it, and the editor tells you so.
+  - Only walk, strafe, jump, sneak and hold-click steps can be grouped. `PRESS_ENTER`, inventory, hotbar, drop, restock, look and container steps always run on their own.
   - **Tip:** put a short `WAIT` between one `With Prev` group and the next, so the keys and clicks reset cleanly before the next group starts.
 - **Paced container clicks.** After a container opens, the macro waits 5 ticks for the server to send its contents, then clicks at a safe rate. With `Fast` ON on a step, it waits 2 ticks and does up to 4 clicks per tick instead.
 
@@ -108,6 +121,8 @@ Other Minecraft versions and other loaders are not supported.
 - **Strict slot boundaries.** In an open container, container slots are `0 .. containerSize - 1`. Your inventory sits at `containerSize` through `containerSize + 35`: the **27 main slots + 9 hotbar slots**. Deposit and fill steps only ever touch that inventory range, and each slot is also checked to belong to your own inventory. `CLICK_MENU_SLOT` only ever clicks container slots `0 .. containerSize - 1`. **Armor, offhand and crafting slots are never touched.** `Fast` does not change any of these limits.
 - **Container steps wait, then finish.** For `CHEST_QUICK_MOVE_ALL`, `TAKE_FROM_CONTAINER`, `PUT_ONE_IN_CONTAINER`, `PUT_ALL_IN_CONTAINER`, `FILL_CONTAINER_UNTIL_FULL` and `CLICK_MENU_SLOT`, the duration is the *maximum time to wait for the container to open*. They end as soon as the work is done, not after the full duration. A duration of `0` waits up to 3 seconds. `FILL_CONTAINER_UNTIL_FULL` can keep running after the container opens, for as long as its `Wait (s)` allows.
 - **Randomized timing (optional).** With `Jitter` on, a step gets a random extra delay between 0 and the chosen value (50, 100 or 150 ms, never more than 150 ms). It only adds time and never shortens a step, and every step still runs at least one tick.
+- **Tool gate.** Right before a step that attacks, mines or uses an item starts (and again every tick while it runs), the macro checks the held item. If its remaining uses are at or below `Min uses`, the macro stops before that action fires.
+- **Auto-eat and containers.** Eating never force-closes a container that a later step needs. If a container step is due soon, or the current step may be opening one, eating waits for it to finish, for at most 20 seconds, before closing anything and starting to eat.
 
 ---
 
@@ -203,7 +218,7 @@ Turn `Loop` **ON**.
 
 This keeps moving matching items into the chest for up to 120 seconds, including items that arrive while it is open. It leaves as soon as the chest is full or the 120 seconds are over.
 
-### Managing Presets, Fail-Safes and Auto-Eat
+### Managing Presets, Fail-Safes, Auto-Eat and Tool Guard
 
 **Presets**
 
@@ -218,7 +233,7 @@ This keeps moving matching items into the chest for up to 120 seconds, including
 **Fail-safes**
 
 - The **`Fail-Safes: ON/OFF`** button is the master toggle. Default: ON.
-- **`Min uses`** (default `15`): stops when the tool in your main hand has fewer uses left than this. Items that can't be damaged are ignored. `0` disables this check.
+- **`Min uses`** (default `15`): stops when a tool you are using has this many uses left or fewer. Items that can't be damaged are ignored. `0` disables this check. By default it only runs during steps that attack, mine or use items; turn on `Held Guard` below to also stop when you are merely holding a low tool.
 - **`Min HP`** (default `6`): stops when your health falls below this. Health is in half-hearts, so `6` is 3 hearts and `20` is full health. `0` disables this check.
 - Also active while fail-safes are ON:
   - a health drop of 6 or more in one tick
@@ -227,6 +242,13 @@ This keeps moving matching items into the chest for up to 120 seconds, including
 - You can change the health-drop and teleport thresholds in `config/farm_macro.json` under `failSafe` (`maxHealthDropPerTick`, `maxMovePerTick`).
 - A fail-safe stop releases all keys and posts one chat message, for example `[Farm Macro] FAIL-SAFE: stopped - health low (4.0)`.
 - Regardless of the toggle, the macro also stops if you die, leave the world, or disconnect.
+
+**Held Guard**
+
+Click **`Settings`** in the top bar, then use the tab button to pick `Tool`.
+
+- **`Held Guard: ON/OFF`** (default OFF). When ON, holding a tool at or below `Min uses` stops the macro even during idle or non-tool steps, as in v2.2.0 and earlier.
+- When OFF, a low tool stops the macro only right before a step that attacks, mines or uses an item.
 
 **Low-health logout**
 
@@ -250,12 +272,15 @@ Click **`Settings`** in the top bar, then use the tab button to pick `Auto-Eat`.
 - **`Auto-Eat: ON/OFF`** (default OFF), **`Slot: 1-9`** (the hotbar slot that holds your food, default 9) and **`Eat at`** (hunger threshold in hunger points, `1`-`19`, default `14`; 20 is full, so `14` is 7 shanks).
 - Auto-eat works while the macro is running. It watches your hunger, and when it is at or below the threshold it:
   1. releases all held keys,
-  2. switches to the food slot,
-  3. starts eating the food directly, so a chest or other block under your crosshair is never opened,
-  4. keeps eating bite after bite until your hunger reaches `20/20`,
-  5. then puts your original hotbar slot back, shifts the step timers by the time spent eating, and carries on with the same step. The countdown is paused while it eats.
-- **Menu-safe:** it never acts while any screen is open (inventory, container, this mod's screen, anything). It simply waits until the screen is closed. If a screen opens in the middle of a meal, it stops, restores your slot, and eats again once the screen is closed and you are still hungry.
-- **Safe moments only:** it starts during walk, strafe, jump, hold-click, `WAIT`, `LOOK_AT`, `PRESS_ENTER`, single click and `HOTBAR_SLOT` steps, after the step has run at least one tick. It never starts in the middle of a drop, restock, inventory or container step.
+  2. closes any open screen or container, waiting a few ticks so the server registers the close,
+  3. switches to the food slot,
+  4. starts eating the food directly, so a chest or other block under your crosshair is never opened,
+  5. keeps eating bite after bite until your hunger reaches `20/20`,
+  6. then puts your original hotbar slot back, shifts the step timers by the time spent eating, and carries on with the same step. The countdown is paused while it eats.
+- **Closes blocking screens:** rather than only waiting for an open screen to close, it now closes it (both the container and the client screen) so it isn't delayed. It retries up to 5 times if a screen keeps reopening, then waits 30 seconds before trying again.
+- **Container-safe:** it will not close a container that the macro's own next step needs. If a container step (take, put, fill, menu click) is due soon, or the current step may be opening a container (right-click, hold use, a command), eating waits for that step to finish first, for at most 20 seconds, so it never closes a chest the macro just opened.
+- **If a screen opens mid-meal** for some other reason, it closes that screen too, pauses briefly, and continues eating once it is gone and you are still hungry.
+- **Safe moments only:** it starts during walk, strafe, jump, sneak, hold-click, `WAIT`, `LOOK_AT`, `PRESS_ENTER`, single click and `HOTBAR_SLOT` steps, after the step has run at least one tick. It never starts in the middle of a drop, restock, inventory or container step.
 - **Food only:** the food slot must hold an edible item. An empty slot or a non-food item (for example blocks) is never used.
 - **Limits:** it gives up if nothing happens for 8 seconds (no bite started, no food eaten, hunger unchanged), and a single meal is capped at 120 seconds. If it stops before you are full (for example, no food left), it posts one message such as `Auto-eat stopped at 14/20` and waits 30 seconds before trying again.
 
@@ -274,6 +299,7 @@ Every step has a **duration**. For steps that act once (clicks, jumps, screen an
 | `STRAFE_RIGHT` | duration, optional `With Prev` | Holds your Right key. |
 | `HOLD_JUMP` | duration, optional `With Prev` | Holds your Jump key for the duration, so you keep jumping while on the ground. |
 | `JUMP_ONCE` | duration, optional `With Prev` | Presses your Jump key once at the start of the step (one jump), then waits out the duration. |
+| `SNEAK` (shown as `Sneak (Shift)`) | duration, optional `With Prev` | Holds your Shift (sneak) key for the duration, then releases it. |
 | `LOOK_AT` | duration, yaw, pitch (type them, or `Capture Look`) | Smoothly turns your camera to the yaw and pitch over the duration, taking the shortest way round. Yaw is wrapped to -180 to 180, pitch is limited to -90 to 90. Empty or invalid numbers show a red message and the step is not added. |
 | `RIGHT_CLICK_WORLD` | duration | One use-click on whatever you are aiming at, then waits. |
 | `LEFT_CLICK_WORLD` | duration | One attack-click, then waits. |
@@ -300,7 +326,7 @@ These appear in the options row under the editor, and are saved with each step.
 
 | Option | Applies to | What it does |
 |---|---|---|
-| `With Prev` | walk, strafe, `HOLD_JUMP`, `JUMP_ONCE`, hold-click steps | Starts the step together with the previous step instead of after it. Default OFF. |
+| `With Prev` | walk, strafe, `HOLD_JUMP`, `JUMP_ONCE`, `SNEAK`, hold-click steps | Starts the step together with the previous step instead of after it. Default OFF. |
 | `Sprint` | `WALK_FORWARD` | Also holds your Sprint key. Default OFF. |
 | `Fast` | `CHEST_QUICK_MOVE_ALL`, `TAKE_FROM_CONTAINER`, `PUT_ALL_IN_CONTAINER`, `FILL_CONTAINER_UNTIL_FULL` | Up to 4 slot clicks per tick and a 2-tick open wait, instead of the paced default. Default OFF. |
 | `Wait (s)` | `FILL_CONTAINER_UNTIL_FULL` | How long to keep scanning and moving items. Default 30. `0` = single pass. |
@@ -314,13 +340,14 @@ These appear in the options row under the editor, and are saved with each step.
 - **Client-side automation tool.** Farm Macro sends the same kinds of packets a player does: key input, slot clicks, hotbar selection, item use, drops, chat and commands. It adds no custom packets and needs nothing installed on the server.
 - **Check server rules first.** Many multiplayer servers ban or restrict AFK macros, auto-farming, automated clicking or inventory automation, and anti-cheat may flag them. You are responsible for following the rules of any server you use it on.
 - **Know the limits.**
-  - Steps run one at a time, except walk, strafe, jump and hold-click steps that you group with `With Prev`. Everything else (commands, inventory, hotbar, drop, restock, look and container steps) never runs together with another step.
+  - Steps run one at a time, except walk, strafe, jump, sneak and hold-click steps that you group with `With Prev`. Everything else (commands, inventory, hotbar, drop, restock, look and container steps) never runs together with another step.
   - There is no pathfinding or block detection. The macro does exactly what you program.
   - Container steps need the container to be in reach and opened by an earlier `RIGHT_CLICK_WORLD` step.
   - Only chests, barrels, shulker boxes, hoppers, droppers and dispensers are supported.
   - `Fast` sends several slot clicks per tick. If a server is strict or items desync, turn `Fast` OFF and use the paced default.
   - Auto-eat only works while the macro is running, and the low-health logout cannot detect staff freezes with certainty.
+  - `Held Guard` OFF means a low tool only stops the macro right before it would be used; ON means holding it stops the macro at any time, as in earlier versions.
 - **Don't leave it unattended somewhere dangerous.** Fail-safes reduce risk but cannot prevent every loss.
 - **Stop any time.** Press `K`, or open the screen with `M` and click `Stop`.
 
-**Config files:** `config/farm_macro.json` (active macro, fail-safe settings including the low-health logout, and auto-eat settings) and `config/farmmacro/*.json` (presets). In `farm_macro.json`, the logout settings are `lowHealthDisconnect` and `disconnectHearts` under `failSafe`, and the auto-eat settings are `enabled`, `foodSlot` and `hungerThreshold` under `autoEat`.
+**Config files:** `config/farm_macro.json` (active macro, fail-safe settings including the low-health logout and the held-tool guard, and auto-eat settings) and `config/farmmacro/*.json` (presets). In `farm_macro.json`, the logout settings are `lowHealthDisconnect` and `disconnectHearts` under `failSafe`, `stopOnLowHeldTool` (the `Held Guard` toggle) is also under `failSafe`, and the auto-eat settings are `enabled`, `foodSlot` and `hungerThreshold` under `autoEat`.
